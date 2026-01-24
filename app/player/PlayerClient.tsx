@@ -8,10 +8,9 @@ const AUDIO_BASE = process.env.NEXT_PUBLIC_AUDIO_BASE_URL!;
 
 function buildAudioUrl(path: string) {
   if (!path) return '';
-  if (/^https?:\/\//i.test(path)) return path; // fallback se vier URL completa
+  if (/^https?:\/\//i.test(path)) return path;
   return `${AUDIO_BASE}/${path.replace(/^\/+/, '')}`;
 }
-
 
 type Track = {
   id: string;
@@ -23,6 +22,27 @@ type Track = {
   sort_order?: number | null;
 };
 
+const STORAGE_KEY = 'radio_state_v1';
+
+function makePlaylistSig(list: Track[]) {
+  return `${list.length}:${list.map((t) => t.id).join(',')}`;
+}
+
+function readSavedState(): any | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedState(state: any) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {}
+}
+
 export default function PlayerClient() {
   const searchParams = useSearchParams();
   const urlPlaylist = searchParams.get('pl');
@@ -33,13 +53,10 @@ export default function PlayerClient() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(true);
-
-  // volume do usuário (0..1)
   const [volume, setVolume] = useState(1);
 
-  // crossfade
   const CROSSFADE_SECONDS = 2.0;
-  const FADE_STEP_MS = 60; // suavidade do fade (menor = mais suave)
+  const FADE_STEP_MS = 60;
 
   const audioARef = useRef<HTMLAudioElement | null>(null);
   const audioBRef = useRef<HTMLAudioElement | null>(null);
@@ -47,7 +64,14 @@ export default function PlayerClient() {
   const crossfadeTriggeredRef = useRef(false);
   const fadeTimerRef = useRef<number | null>(null);
 
-  // limpa timer
+  // ✅ trava: não deixa salvar antes de restaurar
+  const restoringRef = useRef(true);
+
+  // restore / save
+  const restoreTimeRef = useRef<number | null>(null);
+  const lastSaveAtRef = useRef<number>(0);
+  const skipLoadOnIndexChangeRef = useRef(false);
+
   function clearFadeTimer() {
     if (fadeTimerRef.current) {
       window.clearInterval(fadeTimerRef.current);
@@ -55,7 +79,6 @@ export default function PlayerClient() {
     }
   }
 
-  // aplica volume master nos dois (respeita o volume do usuário)
   function setEffectiveVolumes(aVol: number, bVol: number) {
     const a = audioARef.current;
     const b = audioBRef.current;
@@ -63,11 +86,39 @@ export default function PlayerClient() {
     if (b) b.volume = Math.max(0, Math.min(1, bVol * volume));
   }
 
+  function getActiveAudioEl() {
+    const a = audioARef.current;
+    const b = audioBRef.current;
+    if (!a || !b) return null;
+    return activeAudioRef.current === 0 ? a : b;
+  }
+
+  function forceSaveNow() {
+    if (restoringRef.current) return; // ⛔ trava durante restore
+    if (!tracks.length) return;
+
+    const activeEl = getActiveAudioEl();
+    if (!activeEl) return;
+
+    writeSavedState({
+      playlist,
+      sig: makePlaylistSig(tracks),
+      index: currentIndex,
+      time: activeEl.currentTime || 0,
+      volume,
+      isPlaying,
+      updatedAt: Date.now(),
+    });
+  }
+
   // 1) carregar playlist + tracks
   useEffect(() => {
     async function load() {
       setLoading(true);
       setError(null);
+
+      // travar saves durante o boot
+      restoringRef.current = true;
 
       try {
         let activePlaylist = urlPlaylist || '';
@@ -93,14 +144,45 @@ export default function PlayerClient() {
 
         if (error) throw error;
 
-        setTracks(data || []);
-        setCurrentIndex(0);
+        const list = (data || []) as Track[];
+        setTracks(list);
+
         activeAudioRef.current = 0;
         crossfadeTriggeredRef.current = false;
+        clearFadeTimer();
+
+        const saved = readSavedState();
+        const sig = makePlaylistSig(list);
+
+        if (
+          saved &&
+          saved.playlist === activePlaylist &&
+          saved.sig === sig &&
+          typeof saved.index === 'number' &&
+          saved.index >= 0 &&
+          saved.index < list.length
+        ) {
+          if (typeof saved.volume === 'number') setVolume(saved.volume);
+          if (typeof saved.isPlaying === 'boolean') setIsPlaying(saved.isPlaying);
+
+          restoreTimeRef.current = typeof saved.time === 'number' ? saved.time : 0;
+          setCurrentIndex(saved.index);
+        } else {
+          restoreTimeRef.current = null;
+          setCurrentIndex(0);
+        }
+
+        // ✅ libera saves só depois que o React aplicar os estados iniciais
+        setTimeout(() => {
+          restoringRef.current = false;
+        }, 0);
       } catch (err) {
         console.error(err);
         setError('Não foi possível carregar as músicas.');
         setTracks([]);
+        setTimeout(() => {
+          restoringRef.current = false;
+        }, 0);
       } finally {
         setLoading(false);
       }
@@ -119,6 +201,18 @@ export default function PlayerClient() {
     const b = audioBRef.current;
     if (!a || !b) return;
 
+    if (skipLoadOnIndexChangeRef.current) {
+      skipLoadOnIndexChangeRef.current = false;
+      clearFadeTimer();
+      crossfadeTriggeredRef.current = false;
+
+      const active = activeAudioRef.current;
+      setEffectiveVolumes(active === 0 ? 1 : 0, active === 0 ? 0 : 1);
+
+      forceSaveNow();
+      return;
+    }
+
     clearFadeTimer();
     crossfadeTriggeredRef.current = false;
 
@@ -133,8 +227,18 @@ export default function PlayerClient() {
     activeEl.currentTime = 0;
     activeEl.src = buildAudioUrl(currentTrack.url);
 
-    // volumes iniciais: ativo = 1, inativo = 0
     setEffectiveVolumes(active === 0 ? 1 : 0, active === 0 ? 0 : 1);
+
+    const onLoaded = () => {
+      if (restoreTimeRef.current != null) {
+        try {
+          activeEl.currentTime = Math.max(0, restoreTimeRef.current);
+        } catch {}
+        restoreTimeRef.current = null;
+      }
+      activeEl.removeEventListener('loadedmetadata', onLoaded);
+    };
+    activeEl.addEventListener('loadedmetadata', onLoaded);
 
     if (isPlaying) {
       activeEl.play().catch(() => setIsPlaying(false));
@@ -156,22 +260,52 @@ export default function PlayerClient() {
       a.pause();
       b.pause();
     }
+
+    forceSaveNow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying]);
 
-  // 4) se mexer no volume, reaplica volumes atuais mantendo proporção
+  // 4) volume (não atrapalha crossfade)
   useEffect(() => {
     const a = audioARef.current;
     const b = audioBRef.current;
     if (!a || !b) return;
 
-    // a.volume e b.volume já estão "final", mas a gente precisa garantir que o master mudou
-    // então recalculamos baseado em qual é o ativo (sem saber o mix atual exato).
-    // (simples e funciona: mantém ativo em 1 e inativo em 0 quando não está em crossfade)
+    if (fadeTimerRef.current != null) return;
+
     const active = activeAudioRef.current;
     setEffectiveVolumes(active === 0 ? 1 : 0, active === 0 ? 0 : 1);
+
+    forceSaveNow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [volume]);
 
-  // 5) crossfade (SEM WebAudio)
+  // 5) autosave a cada 10s + beforeunload
+  useEffect(() => {
+    if (!tracks.length) return;
+
+    const interval = window.setInterval(() => {
+      if (restoringRef.current) return;
+      const now = Date.now();
+      if (now - lastSaveAtRef.current < 8000) return;
+      lastSaveAtRef.current = now;
+
+      forceSaveNow();
+    }, 10000);
+
+    const onBeforeUnload = () => {
+      forceSaveNow();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tracks, playlist, currentIndex, volume, isPlaying]);
+
+  // 6) crossfade
   function maybeCrossfade() {
     if (!tracks.length) return;
     if (crossfadeTriggeredRef.current) return;
@@ -203,71 +337,88 @@ export default function PlayerClient() {
       inactiveEl.currentTime = 0;
       inactiveEl.src = buildAudioUrl(nextTrack.url);
 
-      // inicia inativo com volume 0
       setEffectiveVolumes(active === 0 ? 1 : 0, active === 0 ? 0 : 1);
 
-      inactiveEl.play().then(() => {
-        const steps = Math.max(1, Math.round((CROSSFADE_SECONDS * 1000) / FADE_STEP_MS));
-        let i = 0;
+      inactiveEl
+        .play()
+        .then(() => {
+          const steps = Math.max(1, Math.round((CROSSFADE_SECONDS * 1000) / FADE_STEP_MS));
+          let i = 0;
 
-        fadeTimerRef.current = window.setInterval(() => {
-          i++;
-          const t = i / steps; // 0..1
+          fadeTimerRef.current = window.setInterval(() => {
+            i++;
+            const t = i / steps;
 
-          // linear fade
-          const outVol = 1 - t;
-          const inVol = t;
+            const outVol = 1 - t;
+            const inVol = t;
 
-          if (active === 0) setEffectiveVolumes(outVol, inVol);
-          else setEffectiveVolumes(inVol, outVol);
+            if (active === 0) setEffectiveVolumes(outVol, inVol);
+            else setEffectiveVolumes(inVol, outVol);
 
-          if (i >= steps) {
-            clearFadeTimer();
+            if (i >= steps) {
+              clearFadeTimer();
 
-            activeEl.pause();
-            activeEl.currentTime = 0;
+              activeEl.pause();
+              activeEl.currentTime = 0;
 
-            activeAudioRef.current = active === 0 ? 1 : 0;
-            setCurrentIndex(nextIndex);
+              activeAudioRef.current = active === 0 ? 1 : 0;
 
-            crossfadeTriggeredRef.current = false;
-          }
-        }, FADE_STEP_MS);
-      }).catch(() => {
-        // fallback: troca normal
-        setCurrentIndex((prev) => (prev + 1) % tracks.length);
-        crossfadeTriggeredRef.current = false;
-      });
+              skipLoadOnIndexChangeRef.current = true;
+              setCurrentIndex(nextIndex);
+
+              crossfadeTriggeredRef.current = false;
+            }
+          }, FADE_STEP_MS);
+        })
+        .catch(() => {
+          setCurrentIndex((prev) => (prev + 1) % tracks.length);
+          crossfadeTriggeredRef.current = false;
+        });
     }
   }
 
   function handleTimeUpdate() {
     maybeCrossfade();
+  
+    // salva a cada ~8s enquanto toca (não depende de beforeunload)
+    const now = Date.now();
+    if (now - lastSaveAtRef.current < 8000) return;
+    lastSaveAtRef.current = now;
+  
+    if (restoringRef.current) return;
+    forceSaveNow();
   }
+  
+  
 
   // controles
   function handlePlayPause() {
+    forceSaveNow();
     setIsPlaying((prev) => !prev);
   }
+
   function handleNext() {
     if (!tracks.length) return;
+    forceSaveNow();
     clearFadeTimer();
     crossfadeTriggeredRef.current = false;
     setCurrentIndex((prev) => (prev + 1) % tracks.length);
     setIsPlaying(true);
   }
+
   function handlePrev() {
     if (!tracks.length) return;
+    forceSaveNow();
     clearFadeTimer();
     crossfadeTriggeredRef.current = false;
     setCurrentIndex((prev) => (prev - 1 < 0 ? tracks.length - 1 : prev - 1));
     setIsPlaying(true);
   }
+
   function handleVolumeChange(e: ChangeEvent<HTMLInputElement>) {
     setVolume(Number(e.target.value));
   }
 
-  // UI estados
   if (loading) {
     return (
       <main className="radio-bg">
@@ -300,7 +451,6 @@ export default function PlayerClient() {
     );
   }
 
-  // UI principal (igual)
   return (
     <main className="radio-bg">
       <div className="radio-card">
@@ -358,7 +508,6 @@ export default function PlayerClient() {
             />
           </div>
 
-          {/* 2 audios (um ativo e outro “próximo”) */}
           <audio ref={audioARef} onTimeUpdate={handleTimeUpdate} />
           <audio ref={audioBRef} onTimeUpdate={handleTimeUpdate} />
 
