@@ -72,6 +72,9 @@ export default function PlayerClient() {
   const lastSaveAtRef = useRef<number>(0);
   const skipLoadOnIndexChangeRef = useRef(false);
 
+  // ✅ anti “duplo ended”
+  const endedLockRef = useRef(false);
+
   function clearFadeTimer() {
     if (fadeTimerRef.current) {
       window.clearInterval(fadeTimerRef.current);
@@ -94,7 +97,7 @@ export default function PlayerClient() {
   }
 
   function forceSaveNow() {
-    if (restoringRef.current) return; // ⛔ trava durante restore
+    if (restoringRef.current) return;
     if (!tracks.length) return;
 
     const activeEl = getActiveAudioEl();
@@ -117,7 +120,6 @@ export default function PlayerClient() {
       setLoading(true);
       setError(null);
 
-      // travar saves durante o boot
       restoringRef.current = true;
 
       try {
@@ -172,17 +174,13 @@ export default function PlayerClient() {
           setCurrentIndex(0);
         }
 
-        // ✅ libera saves só depois que o React aplicar os estados iniciais
-        setTimeout(() => {
-          restoringRef.current = false;
-        }, 0);
+        // ✅ libera (não depende de timeout)
+        restoringRef.current = false;
       } catch (err) {
         console.error(err);
         setError('Não foi possível carregar as músicas.');
         setTracks([]);
-        setTimeout(() => {
-          restoringRef.current = false;
-        }, 0);
+        restoringRef.current = false;
       } finally {
         setLoading(false);
       }
@@ -236,6 +234,10 @@ export default function PlayerClient() {
         } catch {}
         restoreTimeRef.current = null;
       }
+
+      // ✅ extra segurança: garante que não fica preso em "restoring"
+      restoringRef.current = false;
+
       activeEl.removeEventListener('loadedmetadata', onLoaded);
     };
     activeEl.addEventListener('loadedmetadata', onLoaded);
@@ -280,7 +282,7 @@ export default function PlayerClient() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [volume]);
 
-  // 5) autosave a cada 10s + beforeunload
+  // 5) autosave interval + beforeunload (ok manter)
   useEffect(() => {
     if (!tracks.length) return;
 
@@ -379,17 +381,40 @@ export default function PlayerClient() {
 
   function handleTimeUpdate() {
     maybeCrossfade();
-  
-    // salva a cada ~8s enquanto toca (não depende de beforeunload)
+
+    // salva a cada ~8s enquanto toca
     const now = Date.now();
     if (now - lastSaveAtRef.current < 8000) return;
     lastSaveAtRef.current = now;
-  
+
     if (restoringRef.current) return;
     forceSaveNow();
   }
-  
-  
+
+  // ✅ fallback: se a música acabar (crossfade falhou), vai pra próxima
+  function handleEnded() {
+    if (!tracks.length) return;
+    if (!isPlaying) return;
+
+    // evita disparar duas vezes (audioA e audioB)
+    if (endedLockRef.current) return;
+    endedLockRef.current = true;
+    setTimeout(() => {
+      endedLockRef.current = false;
+    }, 500);
+
+    clearFadeTimer();
+    crossfadeTriggeredRef.current = false;
+
+    setCurrentIndex((prev) => (prev + 1) % tracks.length);
+    setIsPlaying(true);
+
+    // tentativa direta de play (anti-autoplay chato)
+    setTimeout(() => {
+      const el = getActiveAudioEl();
+      el?.play().catch(() => {});
+    }, 0);
+  }
 
   // controles
   function handlePlayPause() {
@@ -508,8 +533,8 @@ export default function PlayerClient() {
             />
           </div>
 
-          <audio ref={audioARef} onTimeUpdate={handleTimeUpdate} />
-          <audio ref={audioBRef} onTimeUpdate={handleTimeUpdate} />
+          <audio ref={audioARef} onTimeUpdate={handleTimeUpdate} onEnded={handleEnded} />
+          <audio ref={audioBRef} onTimeUpdate={handleTimeUpdate} onEnded={handleEnded} />
 
           <div className="radio-footer">
             <div className="radio-dot" />
