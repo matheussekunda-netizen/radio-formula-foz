@@ -55,6 +55,7 @@ export default function PlayerClient() {
   const [isPlaying, setIsPlaying] = useState(true);
   const [volume, setVolume] = useState(1);
 
+  // crossfade
   const CROSSFADE_SECONDS = 2.0;
   const FADE_STEP_MS = 60;
 
@@ -64,16 +65,18 @@ export default function PlayerClient() {
   const crossfadeTriggeredRef = useRef(false);
   const fadeTimerRef = useRef<number | null>(null);
 
-  // ✅ trava: não deixa salvar antes de restaurar
-  const restoringRef = useRef(true);
-
   // restore / save
+  const restoringRef = useRef(true);
   const restoreTimeRef = useRef<number | null>(null);
   const lastSaveAtRef = useRef<number>(0);
   const skipLoadOnIndexChangeRef = useRef(false);
 
-  // ✅ anti “duplo ended”
-  const endedLockRef = useRef(false);
+  // watchdog (pra detectar travas)
+  const lastProgressAtRef = useRef<number>(Date.now());
+  const lastKnownTimeRef = useRef<number>(0);
+
+  // wake lock
+  const wakeLockRef = useRef<any | null>(null);
 
   function clearFadeTimer() {
     if (fadeTimerRef.current) {
@@ -96,6 +99,13 @@ export default function PlayerClient() {
     return activeAudioRef.current === 0 ? a : b;
   }
 
+  function getInactiveAudioEl() {
+    const a = audioARef.current;
+    const b = audioBRef.current;
+    if (!a || !b) return null;
+    return activeAudioRef.current === 0 ? b : a;
+  }
+
   function forceSaveNow() {
     if (restoringRef.current) return;
     if (!tracks.length) return;
@@ -114,12 +124,38 @@ export default function PlayerClient() {
     });
   }
 
+  async function requestWakeLock() {
+    try {
+      // @ts-ignore
+      if (!('wakeLock' in navigator)) return;
+      if (wakeLockRef.current) return;
+      // @ts-ignore
+      wakeLockRef.current = await navigator.wakeLock.request('screen');
+      wakeLockRef.current.addEventListener('release', () => {
+        wakeLockRef.current = null;
+      });
+    } catch {
+      // pode falhar em modo economia / permissões / etc. Sem drama.
+      wakeLockRef.current = null;
+    }
+  }
+
+  async function releaseWakeLock() {
+    try {
+      if (wakeLockRef.current) {
+        await wakeLockRef.current.release();
+        wakeLockRef.current = null;
+      }
+    } catch {
+      wakeLockRef.current = null;
+    }
+  }
+
   // 1) carregar playlist + tracks
   useEffect(() => {
     async function load() {
       setLoading(true);
       setError(null);
-
       restoringRef.current = true;
 
       try {
@@ -174,13 +210,16 @@ export default function PlayerClient() {
           setCurrentIndex(0);
         }
 
-        // ✅ libera (não depende de timeout)
-        restoringRef.current = false;
+        setTimeout(() => {
+          restoringRef.current = false;
+        }, 0);
       } catch (err) {
         console.error(err);
         setError('Não foi possível carregar as músicas.');
         setTracks([]);
-        restoringRef.current = false;
+        setTimeout(() => {
+          restoringRef.current = false;
+        }, 0);
       } finally {
         setLoading(false);
       }
@@ -227,6 +266,10 @@ export default function PlayerClient() {
 
     setEffectiveVolumes(active === 0 ? 1 : 0, active === 0 ? 0 : 1);
 
+    // reset watchdog markers
+    lastKnownTimeRef.current = 0;
+    lastProgressAtRef.current = Date.now();
+
     const onLoaded = () => {
       if (restoreTimeRef.current != null) {
         try {
@@ -234,10 +277,6 @@ export default function PlayerClient() {
         } catch {}
         restoreTimeRef.current = null;
       }
-
-      // ✅ extra segurança: garante que não fica preso em "restoring"
-      restoringRef.current = false;
-
       activeEl.removeEventListener('loadedmetadata', onLoaded);
     };
     activeEl.addEventListener('loadedmetadata', onLoaded);
@@ -249,18 +288,16 @@ export default function PlayerClient() {
 
   // 3) play/pause
   useEffect(() => {
-    const a = audioARef.current;
-    const b = audioBRef.current;
-    if (!a || !b) return;
-
-    const active = activeAudioRef.current;
-    const activeEl = active === 0 ? a : b;
+    const activeEl = getActiveAudioEl();
+    if (!activeEl) return;
 
     if (isPlaying) {
       activeEl.play().catch(() => setIsPlaying(false));
+      requestWakeLock(); // tenta manter acordado enquanto toca
     } else {
-      a.pause();
-      b.pause();
+      audioARef.current?.pause();
+      audioBRef.current?.pause();
+      releaseWakeLock();
     }
 
     forceSaveNow();
@@ -282,7 +319,7 @@ export default function PlayerClient() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [volume]);
 
-  // 5) autosave interval + beforeunload (ok manter)
+  // 5) autosave a cada 10s + beforeunload
   useEffect(() => {
     if (!tracks.length) return;
 
@@ -291,7 +328,6 @@ export default function PlayerClient() {
       const now = Date.now();
       if (now - lastSaveAtRef.current < 8000) return;
       lastSaveAtRef.current = now;
-
       forceSaveNow();
     }, 10000);
 
@@ -379,46 +415,159 @@ export default function PlayerClient() {
     }
   }
 
+  function goNextHard() {
+    if (!tracks.length) return;
+    clearFadeTimer();
+    crossfadeTriggeredRef.current = false;
+    setCurrentIndex((prev) => (prev + 1) % tracks.length);
+    setIsPlaying(true);
+  }
+
   function handleTimeUpdate() {
     maybeCrossfade();
 
-    // salva a cada ~8s enquanto toca
-    const now = Date.now();
-    if (now - lastSaveAtRef.current < 8000) return;
-    lastSaveAtRef.current = now;
+    const activeEl = getActiveAudioEl();
+    if (activeEl) {
+      const t = activeEl.currentTime || 0;
+      const now = Date.now();
 
-    if (restoringRef.current) return;
-    forceSaveNow();
+      // marca progresso real
+      if (t > lastKnownTimeRef.current + 0.2) {
+        lastKnownTimeRef.current = t;
+        lastProgressAtRef.current = now;
+      }
+
+      // salva a cada ~8s enquanto toca
+      if (now - lastSaveAtRef.current >= 8000) {
+        lastSaveAtRef.current = now;
+        if (!restoringRef.current) forceSaveNow();
+      }
+    }
   }
 
-  // ✅ fallback: se a música acabar (crossfade falhou), vai pra próxima
-  function handleEnded() {
-    if (!tracks.length) return;
-    if (!isPlaying) return;
+  // 7) watchdog: se o browser pausar/travar, tenta recuperar
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!isPlaying) return;
+      const activeEl = getActiveAudioEl();
+      if (!activeEl) return;
 
-    // evita disparar duas vezes (audioA e audioB)
-    if (endedLockRef.current) return;
-    endedLockRef.current = true;
-    setTimeout(() => {
-      endedLockRef.current = false;
-    }, 500);
+      // se pausou sozinho (sem ser ação do usuário)
+      if (activeEl.paused && !document.hidden) {
+        activeEl.play().catch(() => {});
+      }
 
-    clearFadeTimer();
-    crossfadeTriggeredRef.current = false;
+      // se ficou sem progresso por muito tempo: recarrega o src e tenta continuar
+      const now = Date.now();
+      const stuckMs = now - lastProgressAtRef.current;
+      if (stuckMs > 30000) {
+        const wasTime = activeEl.currentTime || 0;
+        const src = activeEl.src;
 
-    setCurrentIndex((prev) => (prev + 1) % tracks.length);
-    setIsPlaying(true);
+        try {
+          activeEl.pause();
+          activeEl.src = src;
+          activeEl.load();
+          const onCanPlay = () => {
+            activeEl.removeEventListener('canplay', onCanPlay);
+            try {
+              activeEl.currentTime = wasTime;
+            } catch {}
+            activeEl.play().catch(() => {});
+            lastProgressAtRef.current = Date.now();
+          };
+          activeEl.addEventListener('canplay', onCanPlay);
+        } catch {
+          // se der ruim, só avança
+          goNextHard();
+        }
+      }
+    }, 15000);
 
-    // tentativa direta de play (anti-autoplay chato)
-    setTimeout(() => {
-      const el = getActiveAudioEl();
-      el?.play().catch(() => {});
-    }, 0);
-  }
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, tracks.length]);
+
+  // 8) eventos: ended / stalled / waiting / pause inesperado
+  useEffect(() => {
+    const a = audioARef.current;
+    const b = audioBRef.current;
+    if (!a || !b) return;
+
+    const onEnded = (e: Event) => {
+      // se foi o áudio ativo que terminou e não rolou crossfade, avança
+      const activeEl = getActiveAudioEl();
+      if (e.target === activeEl && !crossfadeTriggeredRef.current) {
+        goNextHard();
+      }
+    };
+
+    const onStallLike = () => {
+      // marca como "sem progresso", watchdog vai cuidar
+      lastProgressAtRef.current = Date.now() - 31000;
+    };
+
+    const onPause = (e: Event) => {
+      if (!isPlaying) return;
+      const activeEl = getActiveAudioEl();
+      if (e.target === activeEl && !document.hidden) {
+        activeEl.play().catch(() => {});
+      }
+    };
+
+    a.addEventListener('ended', onEnded);
+    b.addEventListener('ended', onEnded);
+
+    a.addEventListener('stalled', onStallLike);
+    b.addEventListener('stalled', onStallLike);
+    a.addEventListener('waiting', onStallLike);
+    b.addEventListener('waiting', onStallLike);
+    a.addEventListener('error', onStallLike);
+    b.addEventListener('error', onStallLike);
+
+    a.addEventListener('pause', onPause);
+    b.addEventListener('pause', onPause);
+
+    return () => {
+      a.removeEventListener('ended', onEnded);
+      b.removeEventListener('ended', onEnded);
+
+      a.removeEventListener('stalled', onStallLike);
+      b.removeEventListener('stalled', onStallLike);
+      a.removeEventListener('waiting', onStallLike);
+      b.removeEventListener('waiting', onStallLike);
+      a.removeEventListener('error', onStallLike);
+      b.removeEventListener('error', onStallLike);
+
+      a.removeEventListener('pause', onPause);
+      b.removeEventListener('pause', onPause);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, currentIndex, tracks.length]);
+
+  // 9) quando voltar pra aba, tenta retomar wake lock e play
+  useEffect(() => {
+    const onVis = () => {
+      if (!document.hidden && isPlaying) {
+        requestWakeLock();
+        const activeEl = getActiveAudioEl();
+        activeEl?.play().catch(() => {});
+      }
+      if (document.hidden) {
+        // não forço release porque em desktop às vezes atrapalha,
+        // mas se quiser economizar pode descomentar:
+        // releaseWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying]);
 
   // controles
   function handlePlayPause() {
-    forceSaveNow();
+    // quando for "tocar", é um ótimo momento pra pedir wake lock (gesto do usuário)
+    if (!isPlaying) requestWakeLock();
     setIsPlaying((prev) => !prev);
   }
 
@@ -444,6 +593,7 @@ export default function PlayerClient() {
     setVolume(Number(e.target.value));
   }
 
+  // UI states
   if (loading) {
     return (
       <main className="radio-bg">
@@ -500,7 +650,7 @@ export default function PlayerClient() {
 
           <div className="radio-track-info">
             <p className="radio-now-playing">Reproduzindo agora</p>
-            <p className="radio-track-name">{currentTrack?.name}</p>
+            <p className="radio-track-name">{tracks[currentIndex]?.name}</p>
             <p className="radio-track-meta">
               Faixa {currentIndex + 1} de {tracks.length}
             </p>
@@ -533,8 +683,9 @@ export default function PlayerClient() {
             />
           </div>
 
-          <audio ref={audioARef} onTimeUpdate={handleTimeUpdate} onEnded={handleEnded} />
-          <audio ref={audioBRef} onTimeUpdate={handleTimeUpdate} onEnded={handleEnded} />
+          {/* 2 audios */}
+          <audio ref={audioARef} onTimeUpdate={handleTimeUpdate} />
+          <audio ref={audioBRef} onTimeUpdate={handleTimeUpdate} />
 
           <div className="radio-footer">
             <div className="radio-dot" />
