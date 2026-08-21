@@ -1,6 +1,12 @@
 'use client';
 
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type SyntheticEvent,
+} from 'react';
 import { useSearchParams } from 'next/navigation';
 import { supabase } from '../../lib/supabase';
 
@@ -26,7 +32,7 @@ type Track = {
 const STORAGE_KEY = 'radio_state_v1';
 
 function makePlaylistSig(list: Track[]) {
-  return `${list.length}:${list.map((t) => t.id).join(',')}`;
+  return `${list.length}:${list.map((track) => track.id).join(',')}`;
 }
 
 function readSavedState(): any | null {
@@ -48,9 +54,10 @@ export default function PlayerClient() {
   const searchParams = useSearchParams();
   const urlPlaylist = searchParams.get('pl');
 
-  const [playlist, setPlaylist] = useState<string>('loja');
+  const [playlist, setPlaylist] = useState('loja');
   const [tracks, setTracks] = useState<Track[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -58,6 +65,7 @@ export default function PlayerClient() {
   const [volume, setVolume] = useState(1);
 
   const [needsUserPlay, setNeedsUserPlay] = useState(false);
+  const [waitingForNetwork, setWaitingForNetwork] = useState(false);
 
   // ============================================================
   // CONFIGURAÇÕES
@@ -66,21 +74,15 @@ export default function PlayerClient() {
   const CROSSFADE_SECONDS = 2;
   const FADE_STEP_MS = 60;
 
-  // Se ficar sem progresso por este tempo, watchdog intervém.
+  // Se o currentTime não avançar durante esse período,
+  // consideramos o player travado.
   const STUCK_AFTER_MS = 12000;
 
-  // Watchdog verifica a cada 4 segundos.
+  // Frequência do watchdog.
   const WATCHDOG_INTERVAL_MS = 4000;
 
-  // Tenta a mesma faixa até 3 vezes.
-  // Depois pula para a próxima.
-  const MAX_RECOVERY_ATTEMPTS = 3;
-
-  // Quanto tempo esperamos um áudio ficar pronto em cada tentativa.
-  const AUDIO_READY_TIMEOUT_MS = 8000;
-
   // ============================================================
-  // ÁUDIOS / CROSSFADE
+  // AUDIO A / AUDIO B
   // ============================================================
 
   const audioARef = useRef<HTMLAudioElement | null>(null);
@@ -91,17 +93,31 @@ export default function PlayerClient() {
   const crossfadeTriggeredRef = useRef(false);
   const fadeTimerRef = useRef<number | null>(null);
 
-  // Quando o crossfade já carregou a próxima faixa no outro áudio,
-  // evita recarregar tudo ao atualizar currentIndex.
   const skipLoadOnIndexChangeRef = useRef(false);
 
   // ============================================================
-  // ESTADO SALVO
+  // STATE REFS
   // ============================================================
 
-  const restoringRef = useRef(true);
-  const restoreTimeRef = useRef<number | null>(null);
-  const lastSaveAtRef = useRef(0);
+  const tracksRef = useRef<Track[]>([]);
+  const currentIndexRef = useRef(0);
+  const isPlayingRef = useRef(true);
+  const volumeRef = useRef(1);
+
+  // ============================================================
+  // REDE
+  // ============================================================
+
+  const onlineRef = useRef(true);
+
+  /*
+    Se uma música terminar/travar enquanto estiver offline,
+    marcamos que precisamos avançar assim que a internet voltar.
+  */
+  const pendingAdvanceOnReconnectRef = useRef(false);
+
+  // Evita várias chamadas simultâneas de "próxima faixa".
+  const advancingRef = useRef(false);
 
   // ============================================================
   // WATCHDOG
@@ -111,25 +127,12 @@ export default function PlayerClient() {
   const lastKnownTimeRef = useRef(0);
 
   // ============================================================
-  // RECOVERY
+  // RESTORE / SAVE
   // ============================================================
 
-  const recoveringRef = useRef(false);
-  const recoveryAttemptsRef = useRef(0);
-  const recoveryTimerRef = useRef<number | null>(null);
-
-  // Impede que eventos de pause provocados pelo próprio sistema
-  // sejam interpretados como falha.
-  const internalPauseRef = useRef(false);
-
-  // ============================================================
-  // REFS DO ESTADO
-  // ============================================================
-
-  const tracksRef = useRef<Track[]>([]);
-  const currentIndexRef = useRef(0);
-  const isPlayingRef = useRef(true);
-  const volumeRef = useRef(1);
+  const restoringRef = useRef(true);
+  const restoreTimeRef = useRef<number | null>(null);
+  const lastSaveAtRef = useRef(0);
 
   // ============================================================
   // WAKE LOCK
@@ -168,13 +171,6 @@ export default function PlayerClient() {
     }
   }
 
-  function clearRecoveryTimer() {
-    if (recoveryTimerRef.current !== null) {
-      window.clearTimeout(recoveryTimerRef.current);
-      recoveryTimerRef.current = null;
-    }
-  }
-
   function getAudioByIndex(index: 0 | 1) {
     return index === 0 ? audioARef.current : audioBRef.current;
   }
@@ -187,72 +183,44 @@ export default function PlayerClient() {
     return getAudioByIndex(activeAudioRef.current === 0 ? 1 : 0);
   }
 
-  function setRawVolumes(aVol: number, bVol: number) {
+  function setRawVolumes(aVolume: number, bVolume: number) {
     const a = audioARef.current;
     const b = audioBRef.current;
 
-    const masterVolume = volumeRef.current;
+    const master = volumeRef.current;
 
     if (a) {
       a.volume = Math.max(
         0,
-        Math.min(1, aVol * masterVolume)
+        Math.min(1, aVolume * master)
       );
     }
 
     if (b) {
       b.volume = Math.max(
         0,
-        Math.min(1, bVol * masterVolume)
+        Math.min(1, bVolume * master)
       );
     }
   }
 
   function normalizeVolumes() {
-    const active = activeAudioRef.current;
-
-    if (active === 0) {
+    if (activeAudioRef.current === 0) {
       setRawVolumes(1, 0);
     } else {
       setRawVolumes(0, 1);
     }
   }
 
-  function resetAudioElement(audio: HTMLAudioElement) {
-    try {
-      internalPauseRef.current = true;
+  function resetAudio(audio: HTMLAudioElement | null) {
+    if (!audio) return;
 
+    try {
       audio.pause();
       audio.removeAttribute('src');
       audio.load();
       audio.currentTime = 0;
     } catch {}
-
-    window.setTimeout(() => {
-      internalPauseRef.current = false;
-    }, 0);
-  }
-
-  function forceSaveNow() {
-    if (restoringRef.current) return;
-
-    const list = tracksRef.current;
-
-    if (!list.length) return;
-
-    const activeEl = getActiveAudioEl();
-
-    if (!activeEl) return;
-
-    writeSavedState({
-      playlist,
-      sig: makePlaylistSig(list),
-      index: currentIndexRef.current,
-      time: activeEl.currentTime || 0,
-      volume: volumeRef.current,
-      isPlaying: isPlayingRef.current,
-      updatedAt: Date.now(),
-    });
   }
 
   async function requestWakeLock() {
@@ -266,12 +234,9 @@ export default function PlayerClient() {
       wakeLockRef.current =
         await navigator.wakeLock.request('screen');
 
-      wakeLockRef.current.addEventListener(
-        'release',
-        () => {
-          wakeLockRef.current = null;
-        }
-      );
+      wakeLockRef.current.addEventListener('release', () => {
+        wakeLockRef.current = null;
+      });
     } catch {
       wakeLockRef.current = null;
     }
@@ -288,6 +253,26 @@ export default function PlayerClient() {
     }
   }
 
+  function forceSaveNow() {
+    if (restoringRef.current) return;
+
+    const list = tracksRef.current;
+
+    if (!list.length) return;
+
+    const activeEl = getActiveAudioEl();
+
+    writeSavedState({
+      playlist,
+      sig: makePlaylistSig(list),
+      index: currentIndexRef.current,
+      time: activeEl?.currentTime || 0,
+      volume: volumeRef.current,
+      isPlaying: isPlayingRef.current,
+      updatedAt: Date.now(),
+    });
+  }
+
   function isNotAllowedError(err: unknown) {
     return (
       err instanceof DOMException &&
@@ -295,15 +280,10 @@ export default function PlayerClient() {
     );
   }
 
-  function handleNotAllowedError() {
+  function handleAutoplayBlocked() {
     console.warn(
       '[RADIO] Autoplay bloqueado pelo navegador. Aguardando clique em Tocar.'
     );
-
-    clearRecoveryTimer();
-
-    recoveringRef.current = false;
-    recoveryAttemptsRef.current = 0;
 
     isPlayingRef.current = false;
 
@@ -311,140 +291,83 @@ export default function PlayerClient() {
     setNeedsUserPlay(true);
   }
 
-  function handlePlayError(
-    err: unknown,
-    reason: string
-  ) {
-    if (isNotAllowedError(err)) {
-      handleNotAllowedError();
-      return;
-    }
-
-    console.error(
-      `[RADIO] Falha de reprodução | motivo=${reason}`,
-      err
-    );
-
-    recoverPlayback(reason);
-  }
-
-  // ============================================================
-  // ESPERA ÁUDIO FICAR PRONTO
-  // ============================================================
-
-  function waitForAudioReady(
-    audio: HTMLAudioElement
-  ): Promise<void> {
-    return new Promise((resolve, reject) => {
-      let finished = false;
-
-      const cleanup = () => {
-        audio.removeEventListener(
-          'canplay',
-          handleReady
-        );
-
-        audio.removeEventListener(
-          'loadedmetadata',
-          handleReady
-        );
-
-        audio.removeEventListener(
-          'error',
-          handleError
-        );
-
-        window.clearTimeout(timeout);
-      };
-
-      const finishResolve = () => {
-        if (finished) return;
-
-        finished = true;
-        cleanup();
-        resolve();
-      };
-
-      const finishReject = (
-        reason: string
-      ) => {
-        if (finished) return;
-
-        finished = true;
-        cleanup();
-
-        reject(new Error(reason));
-      };
-
-      const handleReady = () => {
-        finishResolve();
-      };
-
-      const handleError = () => {
-        finishReject(
-          `MediaError ${
-            audio.error?.code ?? 'unknown'
-          }`
-        );
-      };
-
-      const timeout = window.setTimeout(
-        () => {
-          finishReject(
-            'Timeout aguardando áudio ficar pronto'
-          );
-        },
-        AUDIO_READY_TIMEOUT_MS
-      );
-
-      audio.addEventListener(
-        'canplay',
-        handleReady
-      );
-
-      audio.addEventListener(
-        'loadedmetadata',
-        handleReady
-      );
-
-      audio.addEventListener(
-        'error',
-        handleError
-      );
-
-      if (audio.readyState >= 2) {
-        finishResolve();
-      }
-    });
-  }
-
   // ============================================================
   // PRÓXIMA FAIXA
+  //
+  // REGRA PRINCIPAL:
+  // UMA FAIXA QUE TRAVOU NÃO É REINICIADA.
   // ============================================================
 
-  function goNextHard(reason = 'next') {
+  function goNextHard(
+    reason: string,
+    switchAudio = true
+  ) {
     const list = tracksRef.current;
 
     if (!list.length) return;
 
-    const oldIndex = currentIndexRef.current;
-    const nextIndex =
-      (oldIndex + 1) % list.length;
+    /*
+      Se não temos internet, NÃO vamos ficar queimando
+      as 255 faixas.
 
-    console.warn(
-      `[RADIO] Pulando faixa | motivo=${reason} | atual="${
-        list[oldIndex]?.name ?? 'desconhecida'
-      }" | próxima="${
-        list[nextIndex]?.name ?? 'desconhecida'
-      }"`
-    );
+      Apenas esperamos a conexão voltar.
+    */
+
+    if (!onlineRef.current) {
+      console.warn(
+        `[RADIO] Sem internet. Próxima faixa ficará pendente | motivo=${reason}`
+      );
+
+      pendingAdvanceOnReconnectRef.current = true;
+
+      setWaitingForNetwork(true);
+
+      return;
+    }
+
+    if (advancingRef.current) {
+      return;
+    }
+
+    advancingRef.current = true;
 
     clearFadeTimer();
-    clearRecoveryTimer();
 
     crossfadeTriggeredRef.current = false;
-    recoveringRef.current = false;
-    recoveryAttemptsRef.current = 0;
+    pendingAdvanceOnReconnectRef.current = false;
+
+    setWaitingForNetwork(false);
+
+    const oldIndex = currentIndexRef.current;
+    const nextIndex = (oldIndex + 1) % list.length;
+
+    const oldTrack = list[oldIndex];
+    const nextTrack = list[nextIndex];
+
+    console.warn(
+      `[RADIO] ⏭ PRÓXIMA FAIXA | motivo=${reason} | "${oldTrack?.name ?? '?'}" -> "${nextTrack?.name ?? '?'}"`
+    );
+
+    /*
+      Se estamos pulando uma faixa porque ela travou,
+      usamos o OUTRO elemento de áudio.
+
+      Assim abandonamos completamente o elemento
+      que pode ter entrado em estado ruim.
+    */
+
+    if (switchAudio) {
+      const oldActive = activeAudioRef.current;
+      const newActive: 0 | 1 = oldActive === 0 ? 1 : 0;
+
+      const oldAudio = getAudioByIndex(oldActive);
+
+      resetAudio(oldAudio);
+
+      activeAudioRef.current = newActive;
+
+      normalizeVolumes();
+    }
 
     lastKnownTimeRef.current = 0;
     lastProgressAtRef.current = Date.now();
@@ -457,256 +380,67 @@ export default function PlayerClient() {
       isPlayingRef.current = true;
       setIsPlaying(true);
     }
+
+    window.setTimeout(() => {
+      advancingRef.current = false;
+    }, 500);
   }
 
   // ============================================================
-  // RECOVERY V2
-  //
-  // O ponto principal desta versão:
-  //
-  // Se Audio A falhou:
-  //   -> NÃO tenta ressuscitar Audio A.
-  //   -> prepara Audio B.
-  //   -> troca o player ativo.
-  //
-  // Se B falhar:
-  //   -> próxima tentativa usa A.
-  //
+  // TRATAMENTO DE FALHA
   // ============================================================
 
-  async function recoverPlayback(
-    reason: string
+  function handlePlaybackFailure(
+    reason: string,
+    err?: unknown
   ) {
-    if (!isPlayingRef.current) return;
-
-    if (recoveringRef.current) {
-      console.warn(
-        `[RADIO] Recovery já em andamento. Ignorando evento: ${reason}`
-      );
-
+    if (isNotAllowedError(err)) {
+      handleAutoplayBlocked();
       return;
     }
 
-    const list = tracksRef.current;
-    const index = currentIndexRef.current;
-    const track = list[index];
-
-    if (!track?.url) {
-      goNextHard('track_sem_url');
-      return;
-    }
-
-    const oldActiveIndex =
-      activeAudioRef.current;
-
-    const newActiveIndex: 0 | 1 =
-      oldActiveIndex === 0 ? 1 : 0;
-
-    const oldAudio =
-      getAudioByIndex(oldActiveIndex);
-
-    const newAudio =
-      getAudioByIndex(newActiveIndex);
-
-    if (!oldAudio || !newAudio) return;
-
-    recoveringRef.current = true;
-
-    clearFadeTimer();
-    clearRecoveryTimer();
-
-    crossfadeTriggeredRef.current = false;
-
-    recoveryAttemptsRef.current += 1;
-
-    const attempt =
-      recoveryAttemptsRef.current;
-
-    console.warn(
-      `[RADIO] Recuperação ${attempt}/${MAX_RECOVERY_ATTEMPTS} | motivo=${reason} | faixa="${track.name}" | Audio ${
-        oldActiveIndex === 0 ? 'A' : 'B'
-      } -> Audio ${
-        newActiveIndex === 0 ? 'A' : 'B'
-      }`
+    console.error(
+      `[RADIO] Falha de áudio | motivo=${reason} | faixa="${
+        tracksRef.current[currentIndexRef.current]?.name ??
+        'desconhecida'
+      }"`,
+      err ?? ''
     );
 
-    if (attempt > MAX_RECOVERY_ATTEMPTS) {
-      console.error(
-        `[RADIO] Faixa "${track.name}" falhou após ${MAX_RECOVERY_ATTEMPTS} tentativas.`
+    /*
+      OFFLINE:
+
+      Não pula várias músicas.
+
+      Marca a próxima como pendente e espera.
+    */
+
+    if (!onlineRef.current) {
+      console.warn(
+        '[RADIO] Falha ocorreu sem internet. Aguardando reconexão.'
       );
 
-      recoveringRef.current = false;
-      recoveryAttemptsRef.current = 0;
+      pendingAdvanceOnReconnectRef.current = true;
 
-      goNextHard(
-        'recovery_max_attempts'
-      );
+      setWaitingForNetwork(true);
 
       return;
     }
 
-    const resumeTime =
-      Number.isFinite(oldAudio.currentTime) &&
-      oldAudio.currentTime > 0
-        ? oldAudio.currentTime
-        : 0;
+    /*
+      ONLINE:
 
-    try {
-      // --------------------------------------------------------
-      // 1. Abandona o player que travou.
-      // --------------------------------------------------------
+      A música falhou mesmo existindo conexão.
 
-      internalPauseRef.current = true;
+      ABANDONA a faixa.
 
-      try {
-        oldAudio.pause();
-      } catch {}
+      Não reinicia a mesma música.
+    */
 
-      // volume zero no player velho
-      if (oldActiveIndex === 0) {
-        setRawVolumes(0, 0);
-      } else {
-        setRawVolumes(0, 0);
-      }
-
-      // --------------------------------------------------------
-      // 2. Limpa completamente o OUTRO elemento.
-      // --------------------------------------------------------
-
-      try {
-        newAudio.pause();
-      } catch {}
-
-      newAudio.removeAttribute('src');
-      newAudio.load();
-
-      // --------------------------------------------------------
-      // 3. Coloca a mesma faixa no player novo.
-      // --------------------------------------------------------
-
-      const freshUrl =
-        buildAudioUrl(track.url);
-
-      newAudio.src = freshUrl;
-      newAudio.preload = 'auto';
-      newAudio.load();
-
-      /*
-        IMPORTANTE:
-
-        Mudamos qual player é considerado ativo ANTES
-        de esperar o novo áudio.
-
-        Assim, eventos de ERROR/STALLED passam a
-        representar corretamente o novo player.
-      */
-
-      activeAudioRef.current =
-        newActiveIndex;
-
-      normalizeVolumes();
-
-      console.info(
-        `[RADIO] Nova conexão de áudio iniciada no Audio ${
-          newActiveIndex === 0 ? 'A' : 'B'
-        }`
-      );
-
-      await waitForAudioReady(newAudio);
-
-      // --------------------------------------------------------
-      // 4. Tenta voltar aproximadamente onde estava.
-      // --------------------------------------------------------
-
-      if (
-        resumeTime > 0 &&
-        Number.isFinite(newAudio.duration) &&
-        newAudio.duration > 0 &&
-        resumeTime <
-          newAudio.duration - 2
-      ) {
-        try {
-          newAudio.currentTime =
-            resumeTime;
-        } catch {}
-      }
-
-      // --------------------------------------------------------
-      // 5. Toca no novo elemento.
-      // --------------------------------------------------------
-
-      try {
-        await newAudio.play();
-      } catch (err) {
-        if (isNotAllowedError(err)) {
-          recoveringRef.current = false;
-
-          handleNotAllowedError();
-
-          return;
-        }
-
-        throw err;
-      }
-
-      // --------------------------------------------------------
-      // 6. Sucesso.
-      // --------------------------------------------------------
-
-      internalPauseRef.current = false;
-
-      try {
-        oldAudio.removeAttribute('src');
-        oldAudio.load();
-      } catch {}
-
-      normalizeVolumes();
-
-      recoveryAttemptsRef.current = 0;
-      recoveringRef.current = false;
-
-      lastKnownTimeRef.current =
-        newAudio.currentTime || 0;
-
-      lastProgressAtRef.current =
-        Date.now();
-
-      console.info(
-        `[RADIO] ✅ RECUPERADO | faixa="${track.name}" | Audio ${
-          newActiveIndex === 0 ? 'A' : 'B'
-        }`
-      );
-    } catch (err) {
-      internalPauseRef.current = false;
-
-      console.error(
-        `[RADIO] ❌ Recovery ${attempt} falhou | faixa="${track.name}"`,
-        err
-      );
-
-      recoveringRef.current = false;
-
-      if (!isPlayingRef.current) {
-        return;
-      }
-
-      /*
-        Não espera muito.
-
-        Após 1,5 segundo tenta novamente.
-        Como activeAudioRef já foi trocado,
-        a próxima tentativa usará o OUTRO player.
-      */
-
-      recoveryTimerRef.current =
-        window.setTimeout(() => {
-          recoveryTimerRef.current = null;
-
-          recoverPlayback(
-            `retry_${attempt + 1}`
-          );
-        }, 1500);
-    }
+    goNextHard(
+      reason,
+      true
+    );
   }
 
   // ============================================================
@@ -721,22 +455,19 @@ export default function PlayerClient() {
       restoringRef.current = true;
 
       try {
-        let activePlaylist =
-          urlPlaylist || '';
+        onlineRef.current = navigator.onLine;
+
+        let activePlaylist = urlPlaylist || '';
 
         if (!activePlaylist) {
-          const { data: config } =
-            await supabase
-              .from('store_config')
-              .select(
-                'current_playlist'
-              )
-              .eq('id', 1)
-              .single();
+          const { data: config } = await supabase
+            .from('store_config')
+            .select('current_playlist')
+            .eq('id', 1)
+            .single();
 
           activePlaylist =
-            config?.current_playlist ??
-            'loja';
+            config?.current_playlist ?? 'loja';
         }
 
         setPlaylist(activePlaylist);
@@ -748,10 +479,7 @@ export default function PlayerClient() {
           .from('tracks')
           .select('*')
           .eq('active', true)
-          .eq(
-            'playlist',
-            activePlaylist
-          )
+          .eq('playlist', activePlaylist)
           .order('sort_order', {
             ascending: true,
           })
@@ -763,87 +491,56 @@ export default function PlayerClient() {
           throw tracksError;
         }
 
-        const list =
-          (data || []) as Track[];
+        const list = (data || []) as Track[];
 
         tracksRef.current = list;
         setTracks(list);
 
         activeAudioRef.current = 0;
 
-        crossfadeTriggeredRef.current =
-          false;
-
-        recoveryAttemptsRef.current = 0;
-        recoveringRef.current = false;
+        crossfadeTriggeredRef.current = false;
+        pendingAdvanceOnReconnectRef.current = false;
+        advancingRef.current = false;
 
         clearFadeTimer();
-        clearRecoveryTimer();
 
-        const saved =
-          readSavedState();
-
-        const sig =
-          makePlaylistSig(list);
+        const saved = readSavedState();
+        const sig = makePlaylistSig(list);
 
         if (
           saved &&
-          saved.playlist ===
-            activePlaylist &&
+          saved.playlist === activePlaylist &&
           saved.sig === sig &&
-          typeof saved.index ===
-            'number' &&
+          typeof saved.index === 'number' &&
           saved.index >= 0 &&
           saved.index < list.length
         ) {
-          if (
-            typeof saved.volume ===
-            'number'
-          ) {
-            volumeRef.current =
-              saved.volume;
-
-            setVolume(
-              saved.volume
-            );
+          if (typeof saved.volume === 'number') {
+            volumeRef.current = saved.volume;
+            setVolume(saved.volume);
           }
 
-          if (
-            typeof saved.isPlaying ===
-            'boolean'
-          ) {
-            isPlayingRef.current =
-              saved.isPlaying;
-
-            setIsPlaying(
-              saved.isPlaying
-            );
+          if (typeof saved.isPlaying === 'boolean') {
+            isPlayingRef.current = saved.isPlaying;
+            setIsPlaying(saved.isPlaying);
           }
 
           restoreTimeRef.current =
-            typeof saved.time ===
-            'number'
+            typeof saved.time === 'number'
               ? saved.time
               : 0;
 
-          currentIndexRef.current =
-            saved.index;
-
-          setCurrentIndex(
-            saved.index
-          );
+          currentIndexRef.current = saved.index;
+          setCurrentIndex(saved.index);
         } else {
-          restoreTimeRef.current =
-            null;
+          restoreTimeRef.current = null;
 
           currentIndexRef.current = 0;
-
           setCurrentIndex(0);
         }
 
         setTimeout(() => {
-          restoringRef.current =
-            false;
+          restoringRef.current = false;
         }, 0);
       } catch (err) {
         console.error(
@@ -859,8 +556,7 @@ export default function PlayerClient() {
         setTracks([]);
 
         setTimeout(() => {
-          restoringRef.current =
-            false;
+          restoringRef.current = false;
         }, 0);
       } finally {
         setLoading(false);
@@ -871,56 +567,41 @@ export default function PlayerClient() {
 
     return () => {
       clearFadeTimer();
-      clearRecoveryTimer();
     };
   }, [urlPlaylist]);
 
-  const currentTrack =
-    tracks[currentIndex];
+  const currentTrack = tracks[currentIndex];
 
   // ============================================================
-  // 2) CARREGA FAIXA ATUAL
+  // 2) CARREGA A FAIXA ATUAL
   // ============================================================
 
   useEffect(() => {
     if (!currentTrack?.url) return;
 
-    const a = audioARef.current;
-    const b = audioBRef.current;
+    currentIndexRef.current = currentIndex;
 
-    if (!a || !b) return;
+    const activeEl = getActiveAudioEl();
+    const inactiveEl = getInactiveAudioEl();
 
-    currentIndexRef.current =
-      currentIndex;
-
-    recoveryAttemptsRef.current = 0;
-    recoveringRef.current = false;
-
-    clearRecoveryTimer();
+    if (!activeEl || !inactiveEl) return;
 
     /*
-      Se foi crossfade, a faixa já está tocando
-      no elemento correto.
+      Quando a mudança veio de um crossfade já concluído,
+      a próxima música já está tocando.
+
+      Não recarrega.
     */
 
-    if (
-      skipLoadOnIndexChangeRef.current
-    ) {
-      skipLoadOnIndexChangeRef.current =
-        false;
+    if (skipLoadOnIndexChangeRef.current) {
+      skipLoadOnIndexChangeRef.current = false;
 
-      clearFadeTimer();
-
-      crossfadeTriggeredRef.current =
-        false;
+      crossfadeTriggeredRef.current = false;
 
       normalizeVolumes();
 
-      const active =
-        getActiveAudioEl();
-
       lastKnownTimeRef.current =
-        active?.currentTime || 0;
+        activeEl.currentTime || 0;
 
       lastProgressAtRef.current =
         Date.now();
@@ -932,102 +613,72 @@ export default function PlayerClient() {
 
     clearFadeTimer();
 
-    crossfadeTriggeredRef.current =
-      false;
+    crossfadeTriggeredRef.current = false;
 
-    const activeEl =
-      getActiveAudioEl();
+    /*
+      Limpa o inativo.
+    */
 
-    const inactiveEl =
-      getInactiveAudioEl();
+    resetAudio(inactiveEl);
 
-    if (
-      !activeEl ||
-      !inactiveEl
-    ) {
-      return;
-    }
+    /*
+      Prepara o ativo com a música nova.
+    */
 
-    // limpa player inativo
-    resetAudioElement(
-      inactiveEl
-    );
-
-    internalPauseRef.current = true;
-
-    try {
-      activeEl.pause();
-    } catch {}
-
-    activeEl.removeAttribute(
-      'src'
-    );
-
-    activeEl.load();
+    resetAudio(activeEl);
 
     activeEl.src =
-      buildAudioUrl(
-        currentTrack.url
-      );
+      buildAudioUrl(currentTrack.url);
 
     activeEl.preload = 'auto';
-
     activeEl.load();
 
     normalizeVolumes();
 
     lastKnownTimeRef.current = 0;
+    lastProgressAtRef.current = Date.now();
 
-    lastProgressAtRef.current =
-      Date.now();
-
-    const onLoaded = () => {
-      if (
-        restoreTimeRef.current !==
-        null
-      ) {
+    const onLoadedMetadata = () => {
+      if (restoreTimeRef.current !== null) {
         try {
-          activeEl.currentTime =
-            Math.max(
-              0,
-              restoreTimeRef.current
-            );
+          activeEl.currentTime = Math.max(
+            0,
+            restoreTimeRef.current
+          );
         } catch {}
 
-        restoreTimeRef.current =
-          null;
+        restoreTimeRef.current = null;
       }
 
       activeEl.removeEventListener(
         'loadedmetadata',
-        onLoaded
+        onLoadedMetadata
       );
     };
 
     activeEl.addEventListener(
       'loadedmetadata',
-      onLoaded
+      onLoadedMetadata
     );
 
-    window.setTimeout(() => {
-      internalPauseRef.current =
-        false;
-    }, 0);
-
-    if (isPlayingRef.current) {
+    if (
+      isPlayingRef.current &&
+      onlineRef.current
+    ) {
       activeEl
         .play()
         .then(() => {
           setNeedsUserPlay(false);
+          setWaitingForNetwork(false);
 
           console.info(
-            `[RADIO] ▶ Tocando: ${currentTrack.name}`
+            `[RADIO] ▶ PLAYING | ${currentTrack.name}`
           );
         })
         .catch((err) => {
-          handlePlayError(
-            err,
-            'initial_play'
+          handlePlaybackFailure(
+            'initial_play_failed',
+            err
           );
         });
     }
@@ -1035,7 +686,7 @@ export default function PlayerClient() {
     return () => {
       activeEl.removeEventListener(
         'loadedmetadata',
-        onLoaded
+        onLoadedMetadata
       );
     };
 
@@ -1050,49 +701,20 @@ export default function PlayerClient() {
   // ============================================================
 
   useEffect(() => {
-    isPlayingRef.current =
-      isPlaying;
+    isPlayingRef.current = isPlaying;
 
-    const activeEl =
-      getActiveAudioEl();
-
-    if (!activeEl) return;
-
-    if (isPlaying) {
-      activeEl
-        .play()
-        .then(() => {
-          setNeedsUserPlay(false);
-
-          lastProgressAtRef.current =
-            Date.now();
-        })
-        .catch((err) => {
-          handlePlayError(
-            err,
-            'state_play'
-          );
-        });
-
-      requestWakeLock();
-    } else {
-      if (
-        !needsUserPlay
-      ) {
-        internalPauseRef.current =
-          true;
-
-        audioARef.current?.pause();
-        audioBRef.current?.pause();
-
-        window.setTimeout(() => {
-          internalPauseRef.current =
-            false;
-        }, 0);
-      }
+    if (!isPlaying) {
+      audioARef.current?.pause();
+      audioBRef.current?.pause();
 
       releaseWakeLock();
+
+      forceSaveNow();
+
+      return;
     }
+
+    requestWakeLock();
 
     forceSaveNow();
 
@@ -1106,9 +728,7 @@ export default function PlayerClient() {
   useEffect(() => {
     volumeRef.current = volume;
 
-    if (
-      fadeTimerRef.current !== null
-    ) {
+    if (fadeTimerRef.current !== null) {
       return;
     }
 
@@ -1126,30 +746,22 @@ export default function PlayerClient() {
   useEffect(() => {
     if (!tracks.length) return;
 
-    const interval =
-      window.setInterval(() => {
-        if (
-          restoringRef.current
-        ) {
-          return;
-        }
+    const interval = window.setInterval(() => {
+      if (restoringRef.current) return;
 
-        const now =
-          Date.now();
+      const now = Date.now();
 
-        if (
-          now -
-            lastSaveAtRef.current <
-          8000
-        ) {
-          return;
-        }
+      if (
+        now - lastSaveAtRef.current <
+        8000
+      ) {
+        return;
+      }
 
-        lastSaveAtRef.current =
-          now;
+      lastSaveAtRef.current = now;
 
-        forceSaveNow();
-      }, 10000);
+      forceSaveNow();
+    }, 10000);
 
     const onBeforeUnload = () => {
       forceSaveNow();
@@ -1161,9 +773,7 @@ export default function PlayerClient() {
     );
 
     return () => {
-      window.clearInterval(
-        interval
-      );
+      window.clearInterval(interval);
 
       window.removeEventListener(
         'beforeunload',
@@ -1185,26 +795,19 @@ export default function PlayerClient() {
   // ============================================================
 
   function maybeCrossfade() {
-    const list =
-      tracksRef.current;
+    const list = tracksRef.current;
 
     if (!list.length) return;
 
-    if (
-      crossfadeTriggeredRef.current
-    ) {
+    if (crossfadeTriggeredRef.current) {
       return;
     }
 
-    if (
-      !isPlayingRef.current
-    ) {
+    if (!isPlayingRef.current) {
       return;
     }
 
-    if (
-      recoveringRef.current
-    ) {
+    if (!onlineRef.current) {
       return;
     }
 
@@ -1215,27 +818,17 @@ export default function PlayerClient() {
       activeIndex === 0 ? 1 : 0;
 
     const activeEl =
-      getAudioByIndex(
-        activeIndex
-      );
+      getAudioByIndex(activeIndex);
 
     const inactiveEl =
-      getAudioByIndex(
-        inactiveIndex
-      );
+      getAudioByIndex(inactiveIndex);
 
-    if (
-      !activeEl ||
-      !inactiveEl
-    ) {
+    if (!activeEl || !inactiveEl) {
       return;
     }
 
-    const duration =
-      activeEl.duration;
-
-    const current =
-      activeEl.currentTime;
+    const duration = activeEl.duration;
+    const current = activeEl.currentTime;
 
     if (
       !Number.isFinite(duration) ||
@@ -1244,60 +837,36 @@ export default function PlayerClient() {
       return;
     }
 
-    const timeLeft =
-      duration - current;
+    const timeLeft = duration - current;
 
-    if (
-      timeLeft >
-      CROSSFADE_SECONDS
-    ) {
+    if (timeLeft > CROSSFADE_SECONDS) {
       return;
     }
 
-    crossfadeTriggeredRef.current =
-      true;
+    crossfadeTriggeredRef.current = true;
 
     clearFadeTimer();
 
     const nextIndex =
-      (currentIndexRef.current +
-        1) %
+      (currentIndexRef.current + 1) %
       list.length;
 
     const nextTrack =
       list[nextIndex];
 
     if (!nextTrack?.url) {
-      crossfadeTriggeredRef.current =
-        false;
-
+      crossfadeTriggeredRef.current = false;
       return;
     }
 
-    try {
-      inactiveEl.pause();
+    resetAudio(inactiveEl);
 
-      inactiveEl.removeAttribute(
-        'src'
-      );
+    inactiveEl.src =
+      buildAudioUrl(nextTrack.url);
 
-      inactiveEl.load();
+    inactiveEl.preload = 'auto';
 
-      inactiveEl.src =
-        buildAudioUrl(
-          nextTrack.url
-        );
-
-      inactiveEl.preload =
-        'auto';
-
-      inactiveEl.load();
-    } catch {
-      crossfadeTriggeredRef.current =
-        false;
-
-      return;
-    }
+    inactiveEl.load();
 
     if (activeIndex === 0) {
       setRawVolumes(1, 0);
@@ -1311,8 +880,7 @@ export default function PlayerClient() {
         const steps = Math.max(
           1,
           Math.round(
-            (CROSSFADE_SECONDS *
-              1000) /
+            (CROSSFADE_SECONDS * 1000) /
               FADE_STEP_MS
           )
         );
@@ -1320,97 +888,60 @@ export default function PlayerClient() {
         let step = 0;
 
         fadeTimerRef.current =
-          window.setInterval(
-            () => {
-              step++;
+          window.setInterval(() => {
+            step++;
 
-              const t =
-                step / steps;
+            const t = step / steps;
 
-              const outVol =
-                1 - t;
+            const outVolume = 1 - t;
+            const inVolume = t;
 
-              const inVol = t;
+            if (activeIndex === 0) {
+              setRawVolumes(
+                outVolume,
+                inVolume
+              );
+            } else {
+              setRawVolumes(
+                inVolume,
+                outVolume
+              );
+            }
 
-              if (
-                activeIndex === 0
-              ) {
-                setRawVolumes(
-                  outVol,
-                  inVol
-                );
-              } else {
-                setRawVolumes(
-                  inVol,
-                  outVol
-                );
-              }
+            if (step >= steps) {
+              clearFadeTimer();
 
-              if (
-                step >= steps
-              ) {
-                clearFadeTimer();
+              /*
+                Novo áudio vira oficialmente ativo.
+              */
 
-                /*
-                  Faz o NOVO player virar
-                  oficialmente o ativo.
-                */
+              activeAudioRef.current =
+                inactiveIndex;
 
-                activeAudioRef.current =
-                  inactiveIndex;
+              resetAudio(activeEl);
 
-                internalPauseRef.current =
-                  true;
+              currentIndexRef.current =
+                nextIndex;
 
-                try {
-                  activeEl.pause();
-                  activeEl.removeAttribute(
-                    'src'
-                  );
-                  activeEl.load();
-                } catch {}
+              skipLoadOnIndexChangeRef.current =
+                true;
 
-                window.setTimeout(
-                  () => {
-                    internalPauseRef.current =
-                      false;
-                  },
-                  0
-                );
+              lastKnownTimeRef.current =
+                inactiveEl.currentTime || 0;
 
-                currentIndexRef.current =
-                  nextIndex;
+              lastProgressAtRef.current =
+                Date.now();
 
-                skipLoadOnIndexChangeRef.current =
-                  true;
+              setCurrentIndex(nextIndex);
 
-                recoveryAttemptsRef.current =
-                  0;
+              crossfadeTriggeredRef.current =
+                false;
 
-                recoveringRef.current =
-                  false;
-
-                lastKnownTimeRef.current =
-                  inactiveEl.currentTime ||
-                  0;
-
-                lastProgressAtRef.current =
-                  Date.now();
-
-                setCurrentIndex(
-                  nextIndex
-                );
-
-                crossfadeTriggeredRef.current =
-                  false;
-
-                console.info(
-                  `[RADIO] Crossfade concluído -> ${nextTrack.name}`
-                );
-              }
-            },
-            FADE_STEP_MS
-          );
+              console.info(
+                `[RADIO] Crossfade concluído -> ${nextTrack.name}`
+              );
+            }
+          }, FADE_STEP_MS);
       })
       .catch((err) => {
         console.error(
@@ -1424,67 +955,70 @@ export default function PlayerClient() {
           false;
 
         /*
-          NÃO troca currentIndex aqui.
+          Se ficou offline durante o crossfade:
+          apenas espera.
 
-          A faixa atual continua até acabar.
+          NÃO reinicia a faixa atual.
+          NÃO fica pulando dezenas de músicas.
+        */
 
-          Quando ended disparar, fazemos
-          troca normal.
+        if (!onlineRef.current) {
+          pendingAdvanceOnReconnectRef.current =
+            true;
 
-          Se o áudio atual travar também,
-          watchdog/recovery assume.
+          setWaitingForNetwork(true);
+
+          return;
+        }
+
+        /*
+          Se ainda estamos online, a faixa atual
+          pode continuar normalmente.
+
+          Quando ela terminar, o evento ended
+          tentará avançar.
         */
       });
   }
 
   // ============================================================
-  // TIMEUPDATE
+  // TIME UPDATE
   // ============================================================
 
   function handleTimeUpdate(
-    e: React.SyntheticEvent<HTMLAudioElement>
+    e: SyntheticEvent<HTMLAudioElement>
   ) {
     const activeEl =
       getActiveAudioEl();
 
     if (
-      e.currentTarget !==
-      activeEl
+      e.currentTarget !== activeEl
     ) {
       return;
     }
 
     maybeCrossfade();
 
-    const t =
+    const time =
       activeEl.currentTime || 0;
 
-    const now =
-      Date.now();
+    const now = Date.now();
 
     if (
-      t >
-      lastKnownTimeRef.current +
-        0.2
+      time >
+      lastKnownTimeRef.current + 0.2
     ) {
-      lastKnownTimeRef.current =
-        t;
-
-      lastProgressAtRef.current =
-        now;
+      lastKnownTimeRef.current = time;
+      lastProgressAtRef.current = now;
     }
 
     if (
-      now -
-        lastSaveAtRef.current >=
+      now - lastSaveAtRef.current >=
       8000
     ) {
-      lastSaveAtRef.current =
-        now;
+      lastSaveAtRef.current = now;
 
-      if (
-        !restoringRef.current
-      ) {
+      if (!restoringRef.current) {
         forceSaveNow();
       }
     }
@@ -1495,80 +1029,75 @@ export default function PlayerClient() {
   // ============================================================
 
   useEffect(() => {
-    const timer =
-      window.setInterval(() => {
+    const timer = window.setInterval(() => {
+      if (!isPlayingRef.current) {
+        return;
+      }
+
+      if (!tracksRef.current.length) {
+        return;
+      }
+
+      if (advancingRef.current) {
+        return;
+      }
+
+      const activeEl =
+        getActiveAudioEl();
+
+      if (!activeEl) return;
+
+      const now = Date.now();
+
+      const stuckMs =
+        now - lastProgressAtRef.current;
+
+      /*
+        OFFLINE:
+
+        Não faz recovery nem troca de música
+        imediatamente.
+
+        Se realmente parar, marca avanço pendente.
+      */
+
+      if (!onlineRef.current) {
         if (
-          !isPlayingRef.current
+          stuckMs > STUCK_AFTER_MS
         ) {
-          return;
-        }
+          pendingAdvanceOnReconnectRef.current =
+            true;
 
-        if (
-          recoveringRef.current
-        ) {
-          return;
-        }
+          setWaitingForNetwork(true);
 
-        if (
-          !tracksRef.current.length
-        ) {
-          return;
-        }
-
-        const activeEl =
-          getActiveAudioEl();
-
-        if (!activeEl) return;
-
-        const now =
-          Date.now();
-
-        const stuckMs =
-          now -
-          lastProgressAtRef.current;
-
-        /*
-          Se o player diz que deveria tocar,
-          mas está pausado:
-        */
-
-        if (
-          activeEl.paused &&
-          !activeEl.ended &&
-          !internalPauseRef.current
-        ) {
           console.warn(
-            '[RADIO] Watchdog detectou player pausado inesperadamente.'
-          );
-
-          recoverPlayback(
-            'watchdog_paused'
-          );
-
-          return;
-        }
-
-        /*
-          currentTime não avançou:
-        */
-
-        if (
-          stuckMs >
-          STUCK_AFTER_MS
-        ) {
-          console.warn(
-            `[RADIO] Watchdog: áudio sem progresso há ${Math.round(
-              stuckMs / 1000
-            )}s`
-          );
-
-          recoverPlayback(
-            'watchdog_stuck'
+            '[RADIO] Áudio parou durante queda de internet. Aguardando reconexão.'
           );
         }
-      },
-      WATCHDOG_INTERVAL_MS
-    );
+
+        return;
+      }
+
+      /*
+        ONLINE mas sem progresso:
+        abandona a música.
+      */
+
+      if (
+        stuckMs > STUCK_AFTER_MS
+      ) {
+        console.warn(
+          `[RADIO] Watchdog: áudio sem progresso há ${Math.round(
+            stuckMs / 1000
+          )}s`
+        );
+
+        goNextHard(
+          'watchdog_stuck',
+          true
+        );
+      }
+    }, WATCHDOG_INTERVAL_MS);
 
     return () => {
       window.clearInterval(timer);
@@ -1578,7 +1107,7 @@ export default function PlayerClient() {
   }, []);
 
   // ============================================================
-  // 8) EVENTOS DOS DOIS <audio>
+  // 8) EVENTOS DOS <audio>
   // ============================================================
 
   useEffect(() => {
@@ -1587,9 +1116,7 @@ export default function PlayerClient() {
 
     if (!a || !b) return;
 
-    const onEnded = (
-      e: Event
-    ) => {
+    const onEnded = (e: Event) => {
       const activeEl =
         getActiveAudioEl();
 
@@ -1606,22 +1133,40 @@ export default function PlayerClient() {
       }
 
       console.info(
-        `[RADIO] Faixa terminou: ${
+        `[RADIO] Faixa terminou | ${
           tracksRef.current[
             currentIndexRef.current
-          ]?.name ??
-          'desconhecida'
+          ]?.name ?? 'desconhecida'
         }`
       );
 
+      /*
+        Se acabou offline:
+        espera conexão voltar.
+
+        Não repete.
+      */
+
+      if (!onlineRef.current) {
+        pendingAdvanceOnReconnectRef.current =
+          true;
+
+        setWaitingForNetwork(true);
+
+        console.warn(
+          '[RADIO] Faixa terminou sem internet. Próxima aguardando reconexão.'
+        );
+
+        return;
+      }
+
       goNextHard(
-        'ended'
+        'ended',
+        true
       );
     };
 
-    const onError = (
-      e: Event
-    ) => {
+    const onError = (e: Event) => {
       const activeEl =
         getActiveAudioEl();
 
@@ -1631,28 +1176,10 @@ export default function PlayerClient() {
         return;
       }
 
-      if (
-        recoveringRef.current
-      ) {
-        return;
-      }
-
       const mediaError =
-        activeEl?.error;
+        activeEl.error;
 
-      console.error(
-        `[RADIO] AUDIO ERROR | code=${
-          mediaError?.code ??
-          'unknown'
-        } | faixa="${
-          tracksRef.current[
-            currentIndexRef.current
-          ]?.name ??
-          'desconhecida'
-        }"`
-      );
-
-      recoverPlayback(
+      handlePlaybackFailure(
         `audio_error_${
           mediaError?.code ??
           'unknown'
@@ -1660,41 +1187,7 @@ export default function PlayerClient() {
       );
     };
 
-    const onStalled = (
-      e: Event
-    ) => {
-      const activeEl =
-        getActiveAudioEl();
-
-      if (
-        e.target !== activeEl
-      ) {
-        return;
-      }
-
-      if (
-        recoveringRef.current
-      ) {
-        return;
-      }
-
-      console.warn(
-        `[RADIO] STALLED | faixa="${
-          tracksRef.current[
-            currentIndexRef.current
-          ]?.name ??
-          'desconhecida'
-        }"`
-      );
-
-      recoverPlayback(
-        'stalled'
-      );
-    };
-
-    const onWaiting = (
-      e: Event
-    ) => {
+    const onStalled = (e: Event) => {
       const activeEl =
         getActiveAudioEl();
 
@@ -1705,28 +1198,44 @@ export default function PlayerClient() {
       }
 
       console.warn(
-        `[RADIO] WAITING | faixa="${
+        `[RADIO] STALLED | ${
           tracksRef.current[
             currentIndexRef.current
           ]?.name ??
           'desconhecida'
-        }"`
+        }`
       );
 
       /*
-        WAITING sozinho não inicia recovery.
+        Stalled pode ser curto.
 
-        Streaming pode gerar WAITING
-        por alguns milissegundos normalmente.
+        Não pula imediatamente.
 
-        Se realmente travar,
-        watchdog pega em 12 segundos.
+        Watchdog decide depois de 12 segundos.
       */
     };
 
-    const onPlaying = (
-      e: Event
-    ) => {
+    const onWaiting = (e: Event) => {
+      const activeEl =
+        getActiveAudioEl();
+
+      if (
+        e.target !== activeEl
+      ) {
+        return;
+      }
+
+      console.warn(
+        `[RADIO] WAITING | ${
+          tracksRef.current[
+            currentIndexRef.current
+          ]?.name ??
+          'desconhecida'
+        }`
+      );
+    };
+
+    const onPlaying = (e: Event) => {
       const activeEl =
         getActiveAudioEl();
 
@@ -1741,6 +1250,8 @@ export default function PlayerClient() {
 
       lastProgressAtRef.current =
         Date.now();
+
+      setWaitingForNetwork(false);
 
       console.info(
         `[RADIO] ▶ PLAYING | ${
@@ -1858,90 +1369,82 @@ export default function PlayerClient() {
   }, []);
 
   // ============================================================
-  // 9) VOLTOU PARA A ABA
+  // 9) INTERNET ONLINE / OFFLINE
   // ============================================================
 
   useEffect(() => {
-    const onVisibilityChange =
-      () => {
-        if (
-          document.hidden
-        ) {
-          return;
-        }
+    onlineRef.current =
+      navigator.onLine;
 
-        if (
-          !isPlayingRef.current
-        ) {
-          return;
-        }
-
-        requestWakeLock();
-
-        const activeEl =
-          getActiveAudioEl();
-
-        if (
-          activeEl?.paused
-        ) {
-          activeEl
-            .play()
-            .catch((err) => {
-              handlePlayError(
-                err,
-                'visibility_resume'
-              );
-            });
-        }
-      };
-
-    document.addEventListener(
-      'visibilitychange',
-      onVisibilityChange
-    );
-
-    return () => {
-      document.removeEventListener(
-        'visibilitychange',
-        onVisibilityChange
-      );
-    };
-
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // ============================================================
-  // 10) ONLINE / OFFLINE
-  // ============================================================
-
-  useEffect(() => {
     const onOffline = () => {
+      onlineRef.current = false;
+
       console.warn(
-        '[RADIO] 🌐 Navegador detectou internet OFFLINE.'
+        '[RADIO] 🌐 INTERNET OFFLINE'
       );
     };
 
     const onOnline = () => {
+      onlineRef.current = true;
+
+      setWaitingForNetwork(false);
+
       console.info(
-        '[RADIO] 🌐 Internet voltou.'
+        '[RADIO] 🌐 INTERNET VOLTOU'
       );
 
-      /*
-        Não tenta se usuário pausou.
-      */
-
-      if (
-        !isPlayingRef.current
-      ) {
+      if (!isPlayingRef.current) {
         return;
       }
 
-      lastProgressAtRef.current =
-        Date.now();
+      /*
+        Se uma faixa terminou/travou durante a queda:
 
-      recoverPlayback(
-        'internet_online'
-      );
+        VAI PARA A PRÓXIMA.
+
+        NÃO volta para a anterior.
+      */
+
+      if (
+        pendingAdvanceOnReconnectRef.current
+      ) {
+        pendingAdvanceOnReconnectRef.current =
+          false;
+
+        lastProgressAtRef.current =
+          Date.now();
+
+        goNextHard(
+          'internet_reconnected',
+          true
+        );
+
+        return;
+      }
+
+      /*
+        Se não havia falha pendente,
+        mas o áudio atual está parado:
+        também avança.
+
+        Não reinicia a mesma.
+      */
+
+      const activeEl =
+        getActiveAudioEl();
+
+      if (
+        activeEl &&
+        (
+          activeEl.ended ||
+          activeEl.paused
+        )
+      ) {
+        goNextHard(
+          'internet_reconnected_audio_stopped',
+          true
+        );
+      }
     };
 
     window.addEventListener(
@@ -1970,36 +1473,55 @@ export default function PlayerClient() {
   }, []);
 
   // ============================================================
+  // 10) VISIBILITY
+  // ============================================================
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        return;
+      }
+
+      if (!isPlayingRef.current) {
+        return;
+      }
+
+      requestWakeLock();
+
+      /*
+        Não força play da mesma música se ela
+        ficou quebrada.
+
+        Watchdog/rede cuidam disso.
+      */
+    };
+
+    document.addEventListener(
+      'visibilitychange',
+      onVisibilityChange
+    );
+
+    return () => {
+      document.removeEventListener(
+        'visibilitychange',
+        onVisibilityChange
+      );
+    };
+  }, []);
+
+  // ============================================================
   // CONTROLES
   // ============================================================
 
   function handlePlayPause() {
     /*
-      Usuário clicou.
-
-      Agora temos um gesto válido para
-      liberar autoplay do Chrome.
+      TOCAR
     */
 
-    if (
-      !isPlayingRef.current
-    ) {
+    if (!isPlayingRef.current) {
       setNeedsUserPlay(false);
 
-      recoveryAttemptsRef.current =
-        0;
-
-      recoveringRef.current =
-        false;
-
-      clearRecoveryTimer();
-
-      lastProgressAtRef.current =
-        Date.now();
-
-      isPlayingRef.current =
-        true;
-
+      isPlayingRef.current = true;
       setIsPlaying(true);
 
       requestWakeLock();
@@ -2007,77 +1529,77 @@ export default function PlayerClient() {
       const activeEl =
         getActiveAudioEl();
 
-      if (activeEl) {
-        activeEl
-          .play()
-          .then(() => {
-            console.info(
-              '[RADIO] Reprodução iniciada pelo usuário.'
-            );
-          })
-          .catch((err) => {
-            handlePlayError(
-              err,
-              'user_play'
-            );
-          });
+      if (!activeEl) return;
+
+      if (!activeEl.src && currentTrack?.url) {
+        activeEl.src =
+          buildAudioUrl(
+            currentTrack.url
+          );
+
+        activeEl.load();
       }
+
+      activeEl
+        .play()
+        .then(() => {
+          lastProgressAtRef.current =
+            Date.now();
+
+          console.info(
+            '[RADIO] Reprodução iniciada pelo usuário.'
+          );
+        })
+        .catch((err) => {
+          if (
+            isNotAllowedError(err)
+          ) {
+            handleAutoplayBlocked();
+            return;
+          }
+
+          handlePlaybackFailure(
+            'user_play_failed',
+            err
+          );
+        });
 
       return;
     }
 
     /*
-      Usuário clicou PAUSAR.
+      PAUSAR
     */
 
-    isPlayingRef.current =
-      false;
+    isPlayingRef.current = false;
 
     setIsPlaying(false);
-
     setNeedsUserPlay(false);
 
-    clearRecoveryTimer();
+    audioARef.current?.pause();
+    audioBRef.current?.pause();
 
-    recoveringRef.current =
-      false;
+    releaseWakeLock();
+
+    forceSaveNow();
   }
 
   function handleNext() {
-    if (
-      !tracksRef.current.length
-    ) {
+    if (!tracksRef.current.length) {
       return;
     }
 
     forceSaveNow();
 
-    clearFadeTimer();
-    clearRecoveryTimer();
-
-    crossfadeTriggeredRef.current =
-      false;
-
-    recoveringRef.current =
-      false;
-
-    recoveryAttemptsRef.current =
-      0;
-
     isPlayingRef.current = true;
-
     setIsPlaying(true);
 
-    const nextIndex =
-      (currentIndexRef.current +
-        1) %
-      tracksRef.current.length;
+    pendingAdvanceOnReconnectRef.current =
+      false;
 
-    currentIndexRef.current =
-      nextIndex;
-
-    setCurrentIndex(
-      nextIndex
+    goNextHard(
+      'user_next',
+      true
     );
   }
 
@@ -2089,39 +1611,51 @@ export default function PlayerClient() {
       return;
     }
 
+    if (!onlineRef.current) {
+      return;
+    }
+
     forceSaveNow();
 
     clearFadeTimer();
-    clearRecoveryTimer();
 
     crossfadeTriggeredRef.current =
       false;
 
-    recoveringRef.current =
+    pendingAdvanceOnReconnectRef.current =
       false;
 
-    recoveryAttemptsRef.current =
-      0;
+    const oldActive =
+      activeAudioRef.current;
 
-    isPlayingRef.current =
-      true;
+    const newActive: 0 | 1 =
+      oldActive === 0 ? 1 : 0;
 
-    setIsPlaying(true);
+    resetAudio(
+      getAudioByIndex(oldActive)
+    );
+
+    activeAudioRef.current =
+      newActive;
+
+    normalizeVolumes();
 
     const prevIndex =
-      currentIndexRef.current -
-        1 <
-      0
+      currentIndexRef.current - 1 < 0
         ? list.length - 1
-        : currentIndexRef.current -
-          1;
+        : currentIndexRef.current - 1;
 
     currentIndexRef.current =
       prevIndex;
 
-    setCurrentIndex(
-      prevIndex
-    );
+    setCurrentIndex(prevIndex);
+
+    isPlayingRef.current = true;
+    setIsPlaying(true);
+
+    lastKnownTimeRef.current = 0;
+    lastProgressAtRef.current =
+      Date.now();
   }
 
   function handleVolumeChange(
@@ -2133,9 +1667,7 @@ export default function PlayerClient() {
     volumeRef.current =
       nextVolume;
 
-    setVolume(
-      nextVolume
-    );
+    setVolume(nextVolume);
   }
 
   // ============================================================
@@ -2277,13 +1809,25 @@ export default function PlayerClient() {
             </div>
           )}
 
+          {waitingForNetwork && (
+            <div
+              style={{
+                marginTop: 12,
+                marginBottom: 8,
+                textAlign: 'center',
+                fontSize: 13,
+                opacity: 0.85,
+              }}
+            >
+              Aguardando conexão para continuar a rádio…
+            </div>
+          )}
+
           <div className="radio-controls">
             <button
               type="button"
               className="radio-btn ghost"
-              onClick={
-                handlePrev
-              }
+              onClick={handlePrev}
             >
               ‹‹
             </button>
@@ -2291,9 +1835,7 @@ export default function PlayerClient() {
             <button
               type="button"
               className="radio-btn primary"
-              onClick={
-                handlePlayPause
-              }
+              onClick={handlePlayPause}
             >
               {isPlaying
                 ? 'Pausar'
@@ -2303,9 +1845,7 @@ export default function PlayerClient() {
             <button
               type="button"
               className="radio-btn ghost"
-              onClick={
-                handleNext
-              }
+              onClick={handleNext}
             >
               ››
             </button>
