@@ -11,12 +11,10 @@ import { supabase } from '../../lib/supabase';
 
 const AUDIO_BASE = process.env.NEXT_PUBLIC_AUDIO_BASE_URL!;
 
-function buildAudioUrl(path: string) {
-  if (!path) return '';
-  if (/^https?:\/\//i.test(path)) return path;
+const STORAGE_KEY = 'radio_state_v1';
 
-  return `${AUDIO_BASE}/${path.replace(/^\/+/, '')}`;
-}
+const WATCHDOG_INTERVAL_MS = 4000;
+const STUCK_AFTER_MS = 12000;
 
 type Track = {
   id: string;
@@ -28,10 +26,15 @@ type Track = {
   sort_order?: number | null;
 };
 
-const STORAGE_KEY = 'radio_state_v1';
+function buildAudioUrl(path: string) {
+  if (!path) return '';
 
-const WATCHDOG_INTERVAL_MS = 4000;
-const STUCK_AFTER_MS = 12000;
+  if (/^https?:\/\//i.test(path)) {
+    return path;
+  }
+
+  return `${AUDIO_BASE}/${path.replace(/^\/+/, '')}`;
+}
 
 function makePlaylistSig(list: Track[]) {
   return `${list.length}:${list.map((track) => track.id).join(',')}`;
@@ -70,10 +73,21 @@ export default function PlayerClient() {
   const [waitingForNetwork, setWaitingForNetwork] = useState(false);
 
   // ============================================================
-  // AUDIO ÚNICO
+  // PLAYER
+  //
+  // IMPORTANTE:
+  // Cada música recebe uma NOVA instância de Audio().
+  // Nunca reutilizamos a instância da faixa anterior.
   // ============================================================
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  /*
+    Cada player recebe uma geração.
+
+    Eventos atrasados de players antigos são ignorados.
+  */
+  const audioGenerationRef = useRef(0);
 
   // ============================================================
   // REFS
@@ -81,12 +95,13 @@ export default function PlayerClient() {
 
   const tracksRef = useRef<Track[]>([]);
   const currentIndexRef = useRef(0);
+
   const isPlayingRef = useRef(true);
   const volumeRef = useRef(1);
 
   const onlineRef = useRef(true);
-  const advancingRef = useRef(false);
 
+  const advancingRef = useRef(false);
   const pendingNextOnReconnectRef = useRef(false);
 
   const lastKnownTimeRef = useRef(0);
@@ -94,12 +109,13 @@ export default function PlayerClient() {
 
   const restoringRef = useRef(true);
   const restoreTimeRef = useRef<number | null>(null);
+
   const lastSaveAtRef = useRef(0);
 
   const wakeLockRef = useRef<any | null>(null);
 
   // ============================================================
-  // SINCRONIZA STATE
+  // STATE -> REF
   // ============================================================
 
   useEffect(() => {
@@ -123,15 +139,8 @@ export default function PlayerClient() {
   }, [volume]);
 
   // ============================================================
-  // HELPERS
+  // WAKE LOCK
   // ============================================================
-
-  function isNotAllowedError(err: unknown) {
-    return (
-      err instanceof DOMException &&
-      err.name === 'NotAllowedError'
-    );
-  }
 
   async function requestWakeLock() {
     try {
@@ -163,6 +172,10 @@ export default function PlayerClient() {
     }
   }
 
+  // ============================================================
+  // SAVE
+  // ============================================================
+
   function forceSaveNow() {
     if (restoringRef.current) return;
     if (!tracksRef.current.length) return;
@@ -180,20 +193,47 @@ export default function PlayerClient() {
     });
   }
 
-  function resetAudio() {
-    const audio = audioRef.current;
-    if (!audio) return;
+  // ============================================================
+  // DESTRÓI O PLAYER ATUAL
+  // ============================================================
+
+  function destroyCurrentAudio() {
+    /*
+      Invalida imediatamente todos os eventos
+      pertencentes ao player anterior.
+    */
+
+    audioGenerationRef.current += 1;
+
+    const oldAudio = audioRef.current;
+
+    audioRef.current = null;
+
+    if (!oldAudio) return;
 
     try {
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
+      oldAudio.pause();
+
+      /*
+        Removendo SRC + load() fazemos o Chromium
+        abandonar a sessão de mídia anterior.
+      */
+
+      oldAudio.removeAttribute('src');
+      oldAudio.load();
     } catch {}
   }
 
   // ============================================================
   // AUTOPLAY
   // ============================================================
+
+  function isNotAllowedError(err: unknown) {
+    return (
+      err instanceof DOMException &&
+      err.name === 'NotAllowedError'
+    );
+  }
 
   function handleAutoplayBlocked() {
     console.warn(
@@ -207,7 +247,7 @@ export default function PlayerClient() {
   }
 
   // ============================================================
-  // PRÓXIMA FAIXA
+  // PRÓXIMA
   // ============================================================
 
   function goNext(reason: string) {
@@ -215,18 +255,26 @@ export default function PlayerClient() {
 
     if (!list.length) return;
 
+    /*
+      Se está offline não vamos consumir
+      toda a playlist tentando arquivos.
+    */
+
     if (!onlineRef.current) {
       pendingNextOnReconnectRef.current = true;
+
       setWaitingForNetwork(true);
 
       console.warn(
-        `[RADIO] Sem internet. Próxima faixa pendente | motivo=${reason}`
+        `[RADIO] Sem internet. Aguardando reconexão | ${reason}`
       );
 
       return;
     }
 
-    if (advancingRef.current) return;
+    if (advancingRef.current) {
+      return;
+    }
 
     advancingRef.current = true;
 
@@ -234,20 +282,27 @@ export default function PlayerClient() {
     const nextIndex = (oldIndex + 1) % list.length;
 
     console.warn(
-      `[RADIO] ⏭ PRÓXIMA | motivo=${reason} | "${
-        list[oldIndex]?.name ?? '?'
-      }" -> "${list[nextIndex]?.name ?? '?'}"`
+      `[RADIO] ⏭ PRÓXIMA | ${reason} | ` +
+        `"${list[oldIndex]?.name ?? '?'}" -> ` +
+        `"${list[nextIndex]?.name ?? '?'}"`
     );
 
     pendingNextOnReconnectRef.current = false;
+
     setWaitingForNetwork(false);
 
-    resetAudio();
+    /*
+      DESTRÓI o player anterior antes
+      de mudar a faixa.
+    */
+
+    destroyCurrentAudio();
 
     lastKnownTimeRef.current = 0;
     lastProgressAtRef.current = Date.now();
 
     currentIndexRef.current = nextIndex;
+
     setCurrentIndex(nextIndex);
 
     if (!isPlayingRef.current) {
@@ -257,11 +312,11 @@ export default function PlayerClient() {
 
     window.setTimeout(() => {
       advancingRef.current = false;
-    }, 500);
+    }, 400);
   }
 
   // ============================================================
-  // FAIXA ANTERIOR
+  // ANTERIOR
   // ============================================================
 
   function goPrevious() {
@@ -270,25 +325,26 @@ export default function PlayerClient() {
     if (!list.length) return;
     if (!onlineRef.current) return;
 
-    const prevIndex =
+    const previousIndex =
       currentIndexRef.current - 1 < 0
         ? list.length - 1
         : currentIndexRef.current - 1;
 
-    resetAudio();
-
-    currentIndexRef.current = prevIndex;
-    setCurrentIndex(prevIndex);
+    destroyCurrentAudio();
 
     lastKnownTimeRef.current = 0;
     lastProgressAtRef.current = Date.now();
+
+    currentIndexRef.current = previousIndex;
+
+    setCurrentIndex(previousIndex);
 
     isPlayingRef.current = true;
     setIsPlaying(true);
   }
 
   // ============================================================
-  // FALHA
+  // ERRO DE REPRODUÇÃO
   // ============================================================
 
   function handlePlaybackFailure(
@@ -301,7 +357,7 @@ export default function PlayerClient() {
     }
 
     console.error(
-      `[RADIO] Falha | motivo=${reason} | faixa="${
+      `[RADIO] ❌ FALHA | ${reason} | faixa="${
         tracksRef.current[currentIndexRef.current]?.name ??
         'desconhecida'
       }"`,
@@ -310,21 +366,264 @@ export default function PlayerClient() {
 
     if (!onlineRef.current) {
       pendingNextOnReconnectRef.current = true;
-      setWaitingForNetwork(true);
 
-      console.warn(
-        '[RADIO] Aguardando internet voltar.'
-      );
+      setWaitingForNetwork(true);
 
       return;
     }
 
-    // Rádio: não repete música com erro.
-    goNext(reason);
+    /*
+      Não tenta ressuscitar a mesma faixa.
+    */
+
+    window.setTimeout(() => {
+      goNext(reason);
+    }, 500);
   }
 
   // ============================================================
-  // 1) CARREGA PLAYLIST
+  // CRIA UM PLAYER COMPLETAMENTE NOVO
+  // ============================================================
+
+  function createFreshAudio(
+    track: Track,
+    restoreTime: number | null = null
+  ) {
+    /*
+      Mata qualquer player anterior primeiro.
+    */
+
+    destroyCurrentAudio();
+
+    /*
+      Nova geração.
+    */
+
+    const generation =
+      audioGenerationRef.current + 1;
+
+    audioGenerationRef.current = generation;
+
+    /*
+      NOVO objeto HTMLAudioElement.
+
+      Não existe reaproveitamento.
+    */
+
+    const audio = new Audio();
+
+    audioRef.current = audio;
+
+    audio.preload = 'auto';
+    audio.volume = volumeRef.current;
+
+    /*
+      Importante para requests CORS da Bunny.
+    */
+
+    audio.crossOrigin = 'anonymous';
+
+    audio.src = buildAudioUrl(track.url);
+
+    lastKnownTimeRef.current = 0;
+    lastProgressAtRef.current = Date.now();
+
+    function isCurrentAudio() {
+      return (
+        audioGenerationRef.current === generation &&
+        audioRef.current === audio
+      );
+    }
+
+    // ----------------------------------------------------------
+    // METADATA
+    // ----------------------------------------------------------
+
+    audio.addEventListener(
+      'loadedmetadata',
+      () => {
+        if (!isCurrentAudio()) return;
+
+        if (
+          restoreTime !== null &&
+          restoreTime > 0 &&
+          Number.isFinite(audio.duration) &&
+          restoreTime < audio.duration - 2
+        ) {
+          try {
+            audio.currentTime = restoreTime;
+          } catch {}
+        }
+      }
+    );
+
+    // ----------------------------------------------------------
+    // PLAYING
+    // ----------------------------------------------------------
+
+    audio.addEventListener(
+      'playing',
+      () => {
+        if (!isCurrentAudio()) return;
+
+        lastKnownTimeRef.current =
+          audio.currentTime || 0;
+
+        lastProgressAtRef.current =
+          Date.now();
+
+        setWaitingForNetwork(false);
+
+        console.info(
+          `[RADIO] ▶ PLAYING | ${track.name} | player ${generation}`
+        );
+      }
+    );
+
+    // ----------------------------------------------------------
+    // TIME UPDATE
+    // ----------------------------------------------------------
+
+    audio.addEventListener(
+      'timeupdate',
+      () => {
+        if (!isCurrentAudio()) return;
+
+        const time =
+          audio.currentTime || 0;
+
+        const now = Date.now();
+
+        if (
+          time >
+          lastKnownTimeRef.current + 0.2
+        ) {
+          lastKnownTimeRef.current = time;
+          lastProgressAtRef.current = now;
+        }
+
+        if (
+          now - lastSaveAtRef.current >=
+          8000
+        ) {
+          lastSaveAtRef.current = now;
+
+          forceSaveNow();
+        }
+      }
+    );
+
+    // ----------------------------------------------------------
+    // ENDED
+    // ----------------------------------------------------------
+
+    audio.addEventListener(
+      'ended',
+      () => {
+        if (!isCurrentAudio()) return;
+
+        console.info(
+          `[RADIO] ✅ TERMINOU | ${track.name}`
+        );
+
+        if (!onlineRef.current) {
+          pendingNextOnReconnectRef.current = true;
+
+          setWaitingForNetwork(true);
+
+          return;
+        }
+
+        goNext('ended');
+      }
+    );
+
+    // ----------------------------------------------------------
+    // ERROR
+    // ----------------------------------------------------------
+
+    audio.addEventListener(
+      'error',
+      () => {
+        if (!isCurrentAudio()) return;
+
+        console.error(
+          `[RADIO] AUDIO ERROR | code=${
+            audio.error?.code ?? 'unknown'
+          } | ${track.name}`
+        );
+
+        handlePlaybackFailure(
+          `audio_error_${
+            audio.error?.code ?? 'unknown'
+          }`
+        );
+      }
+    );
+
+    // ----------------------------------------------------------
+    // STALLED
+    // ----------------------------------------------------------
+
+    audio.addEventListener(
+      'stalled',
+      () => {
+        if (!isCurrentAudio()) return;
+
+        console.warn(
+          `[RADIO] STALLED | ${track.name}`
+        );
+      }
+    );
+
+    // ----------------------------------------------------------
+    // WAITING
+    // ----------------------------------------------------------
+
+    audio.addEventListener(
+      'waiting',
+      () => {
+        if (!isCurrentAudio()) return;
+
+        console.warn(
+          `[RADIO] WAITING | ${track.name}`
+        );
+      }
+    );
+
+    audio.load();
+
+    /*
+      Se a rádio deveria estar tocando,
+      inicia o player NOVO.
+    */
+
+    if (
+      isPlayingRef.current &&
+      onlineRef.current
+    ) {
+      audio
+        .play()
+        .then(() => {
+          if (!isCurrentAudio()) return;
+
+          setNeedsUserPlay(false);
+        })
+        .catch((err) => {
+          if (!isCurrentAudio()) return;
+
+          handlePlaybackFailure(
+            'fresh_audio_play_failed',
+            err
+          );
+        });
+    }
+
+    return audio;
+  }
+
+  // ============================================================
+  // CARREGA PLAYLIST
   // ============================================================
 
   useEffect(() => {
@@ -335,19 +634,23 @@ export default function PlayerClient() {
       restoringRef.current = true;
 
       try {
-        onlineRef.current = navigator.onLine;
+        onlineRef.current =
+          navigator.onLine;
 
-        let activePlaylist = urlPlaylist || '';
+        let activePlaylist =
+          urlPlaylist || '';
 
         if (!activePlaylist) {
-          const { data: config } = await supabase
-            .from('store_config')
-            .select('current_playlist')
-            .eq('id', 1)
-            .single();
+          const { data: config } =
+            await supabase
+              .from('store_config')
+              .select('current_playlist')
+              .eq('id', 1)
+              .single();
 
           activePlaylist =
-            config?.current_playlist ?? 'loja';
+            config?.current_playlist ??
+            'loja';
         }
 
         setPlaylist(activePlaylist);
@@ -359,7 +662,10 @@ export default function PlayerClient() {
           .from('tracks')
           .select('*')
           .eq('active', true)
-          .eq('playlist', activePlaylist)
+          .eq(
+            'playlist',
+            activePlaylist
+          )
           .order('sort_order', {
             ascending: true,
           })
@@ -371,13 +677,17 @@ export default function PlayerClient() {
           throw tracksError;
         }
 
-        const list = (data || []) as Track[];
+        const list =
+          (data || []) as Track[];
 
         tracksRef.current = list;
         setTracks(list);
 
-        const saved = readSavedState();
-        const sig = makePlaylistSig(list);
+        const saved =
+          readSavedState();
+
+        const sig =
+          makePlaylistSig(list);
 
         if (
           saved &&
@@ -387,23 +697,42 @@ export default function PlayerClient() {
           saved.index >= 0 &&
           saved.index < list.length
         ) {
-          if (typeof saved.volume === 'number') {
-            volumeRef.current = saved.volume;
-            setVolume(saved.volume);
+          if (
+            typeof saved.volume ===
+            'number'
+          ) {
+            volumeRef.current =
+              saved.volume;
+
+            setVolume(
+              saved.volume
+            );
           }
 
-          if (typeof saved.isPlaying === 'boolean') {
-            isPlayingRef.current = saved.isPlaying;
-            setIsPlaying(saved.isPlaying);
+          if (
+            typeof saved.isPlaying ===
+            'boolean'
+          ) {
+            isPlayingRef.current =
+              saved.isPlaying;
+
+            setIsPlaying(
+              saved.isPlaying
+            );
           }
 
           restoreTimeRef.current =
-            typeof saved.time === 'number'
+            typeof saved.time ===
+            'number'
               ? saved.time
               : 0;
 
-          currentIndexRef.current = saved.index;
-          setCurrentIndex(saved.index);
+          currentIndexRef.current =
+            saved.index;
+
+          setCurrentIndex(
+            saved.index
+          );
         } else {
           restoreTimeRef.current = null;
 
@@ -411,7 +740,7 @@ export default function PlayerClient() {
           setCurrentIndex(0);
         }
 
-        setTimeout(() => {
+        window.setTimeout(() => {
           restoringRef.current = false;
         }, 0);
       } catch (err) {
@@ -427,7 +756,7 @@ export default function PlayerClient() {
         tracksRef.current = [];
         setTracks([]);
 
-        setTimeout(() => {
+        window.setTimeout(() => {
           restoringRef.current = false;
         }, 0);
       } finally {
@@ -436,85 +765,46 @@ export default function PlayerClient() {
     }
 
     load();
+
+    return () => {
+      destroyCurrentAudio();
+    };
   }, [urlPlaylist]);
 
-  const currentTrack = tracks[currentIndex];
+  const currentTrack =
+    tracks[currentIndex];
 
   // ============================================================
-  // 2) CARREGA MÚSICA
+  // CRIA PLAYER NOVO A CADA MÚSICA
   // ============================================================
 
   useEffect(() => {
     if (!currentTrack?.url) return;
 
-    const audio = audioRef.current;
-    if (!audio) return;
+    currentIndexRef.current =
+      currentIndex;
 
-    currentIndexRef.current = currentIndex;
+    const savedTime =
+      restoreTimeRef.current;
 
-    resetAudio();
+    restoreTimeRef.current = null;
 
-    audio.src = buildAudioUrl(currentTrack.url);
-    audio.preload = 'auto';
-    audio.volume = volumeRef.current;
-
-    audio.load();
-
-    lastKnownTimeRef.current = 0;
-    lastProgressAtRef.current = Date.now();
-
-    const handleLoadedMetadata = () => {
-      if (restoreTimeRef.current !== null) {
-        try {
-          audio.currentTime = Math.max(
-            0,
-            restoreTimeRef.current
-          );
-        } catch {}
-
-        restoreTimeRef.current = null;
-      }
-
-      audio.removeEventListener(
-        'loadedmetadata',
-        handleLoadedMetadata
-      );
-    };
-
-    audio.addEventListener(
-      'loadedmetadata',
-      handleLoadedMetadata
+    console.info(
+      `[RADIO] 🆕 NOVO PLAYER | faixa=${currentTrack.name}`
     );
 
-    if (
-      isPlayingRef.current &&
-      onlineRef.current
-    ) {
-      audio
-        .play()
-        .then(() => {
-          setNeedsUserPlay(false);
-          setWaitingForNetwork(false);
-
-          lastProgressAtRef.current = Date.now();
-
-          console.info(
-            `[RADIO] ▶ PLAYING | ${currentTrack.name}`
-          );
-        })
-        .catch((err) => {
-          handlePlaybackFailure(
-            'initial_play_failed',
-            err
-          );
-        });
-    }
+    createFreshAudio(
+      currentTrack,
+      savedTime
+    );
 
     return () => {
-      audio.removeEventListener(
-        'loadedmetadata',
-        handleLoadedMetadata
-      );
+      /*
+        Quando currentIndex muda,
+        destrói completamente o player anterior.
+      */
+
+      destroyCurrentAudio();
     };
 
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -524,140 +814,118 @@ export default function PlayerClient() {
   ]);
 
   // ============================================================
-  // 3) PLAY / PAUSE
+  // WATCHDOG
   // ============================================================
 
   useEffect(() => {
-    isPlayingRef.current = isPlaying;
+    const interval =
+      window.setInterval(() => {
+        if (
+          !isPlayingRef.current
+        ) {
+          return;
+        }
 
-    if (isPlaying) {
-      requestWakeLock();
-    } else {
-      audioRef.current?.pause();
-      releaseWakeLock();
-    }
+        if (
+          !tracksRef.current.length
+        ) {
+          return;
+        }
 
-    forceSaveNow();
+        if (
+          advancingRef.current
+        ) {
+          return;
+        }
 
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying]);
+        const audio =
+          audioRef.current;
 
-  // ============================================================
-  // 4) AUTOSAVE
-  // ============================================================
+        if (!audio) return;
 
-  useEffect(() => {
-    if (!tracks.length) return;
+        const now = Date.now();
 
-    const interval = window.setInterval(() => {
-      if (restoringRef.current) return;
+        const stuckMs =
+          now -
+          lastProgressAtRef.current;
 
-      const now = Date.now();
+        /*
+          Offline:
+          apenas espera.
+        */
 
-      if (
-        now - lastSaveAtRef.current <
-        8000
-      ) {
-        return;
-      }
+        if (!onlineRef.current) {
+          if (
+            stuckMs >
+            STUCK_AFTER_MS
+          ) {
+            pendingNextOnReconnectRef.current =
+              true;
 
-      lastSaveAtRef.current = now;
+            setWaitingForNetwork(
+              true
+            );
+          }
 
-      forceSaveNow();
-    }, 10000);
+          return;
+        }
 
-    const onBeforeUnload = () => {
-      forceSaveNow();
-    };
+        /*
+          O navegador colocou o áudio em pause
+          sem o usuário pedir.
+        */
 
-    window.addEventListener(
-      'beforeunload',
-      onBeforeUnload
+        if (
+          audio.paused &&
+          !audio.ended
+        ) {
+          console.warn(
+            '[RADIO] Watchdog: player pausado inesperadamente.'
+          );
+
+          goNext(
+            'watchdog_paused'
+          );
+
+          return;
+        }
+
+        /*
+          currentTime deixou de avançar.
+        */
+
+        if (
+          stuckMs >
+          STUCK_AFTER_MS
+        ) {
+          console.warn(
+            `[RADIO] Watchdog: sem progresso há ${Math.round(
+              stuckMs / 1000
+            )}s`
+          );
+
+          goNext(
+            'watchdog_stuck'
+          );
+        }
+      },
+      WATCHDOG_INTERVAL_MS
     );
 
     return () => {
-      window.clearInterval(interval);
-
-      window.removeEventListener(
-        'beforeunload',
-        onBeforeUnload
+      window.clearInterval(
+        interval
       );
-    };
-
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    tracks,
-    playlist,
-    currentIndex,
-    volume,
-    isPlaying,
-  ]);
-
-  // ============================================================
-  // 5) WATCHDOG
-  // ============================================================
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (!isPlayingRef.current) return;
-      if (!tracksRef.current.length) return;
-      if (advancingRef.current) return;
-
-      const audio = audioRef.current;
-      if (!audio) return;
-
-      const now = Date.now();
-
-      const stuckMs =
-        now - lastProgressAtRef.current;
-
-      if (!onlineRef.current) {
-        if (stuckMs > STUCK_AFTER_MS) {
-          pendingNextOnReconnectRef.current = true;
-          setWaitingForNetwork(true);
-
-          console.warn(
-            '[RADIO] Áudio parou durante queda de internet.'
-          );
-        }
-
-        return;
-      }
-
-      if (
-        audio.paused &&
-        !audio.ended
-      ) {
-        console.warn(
-          '[RADIO] Watchdog detectou áudio pausado inesperadamente.'
-        );
-
-        goNext('watchdog_paused');
-        return;
-      }
-
-      if (stuckMs > STUCK_AFTER_MS) {
-        console.warn(
-          `[RADIO] Watchdog: sem progresso há ${Math.round(
-            stuckMs / 1000
-          )}s`
-        );
-
-        goNext('watchdog_stuck');
-      }
-    }, WATCHDOG_INTERVAL_MS);
-
-    return () => {
-      window.clearInterval(timer);
     };
   }, []);
 
   // ============================================================
-  // 6) ONLINE / OFFLINE
+  // ONLINE / OFFLINE
   // ============================================================
 
   useEffect(() => {
-    onlineRef.current = navigator.onLine;
+    onlineRef.current =
+      navigator.onLine;
 
     const onOffline = () => {
       onlineRef.current = false;
@@ -670,18 +938,23 @@ export default function PlayerClient() {
     const onOnline = () => {
       onlineRef.current = true;
 
+      setWaitingForNetwork(false);
+
       console.info(
         '[RADIO] 🌐 INTERNET VOLTOU'
       );
 
-      setWaitingForNetwork(false);
-
-      if (!isPlayingRef.current) return;
+      if (
+        !isPlayingRef.current
+      ) {
+        return;
+      }
 
       if (
         pendingNextOnReconnectRef.current
       ) {
-        pendingNextOnReconnectRef.current = false;
+        pendingNextOnReconnectRef.current =
+          false;
 
         goNext(
           'internet_reconnected'
@@ -690,11 +963,13 @@ export default function PlayerClient() {
         return;
       }
 
-      const audio = audioRef.current;
+      const audio =
+        audioRef.current;
 
       if (
-        audio &&
-        (audio.paused || audio.ended)
+        !audio ||
+        audio.paused ||
+        audio.ended
       ) {
         goNext(
           'internet_reconnected_audio_stopped'
@@ -726,7 +1001,7 @@ export default function PlayerClient() {
   }, []);
 
   // ============================================================
-  // 7) VISIBILITY
+  // VISIBILITY
   // ============================================================
 
   useEffect(() => {
@@ -751,118 +1026,61 @@ export default function PlayerClient() {
   }, []);
 
   // ============================================================
-  // EVENTOS DO AUDIO
+  // AUTOSAVE
   // ============================================================
 
-  function handleTimeUpdate() {
-    const audio = audioRef.current;
+  useEffect(() => {
+    if (!tracks.length) return;
 
-    if (!audio) return;
+    const interval =
+      window.setInterval(() => {
+        if (
+          restoringRef.current
+        ) {
+          return;
+        }
 
-    const time = audio.currentTime || 0;
-    const now = Date.now();
+        forceSaveNow();
+      }, 10000);
 
-    if (
-      time >
-      lastKnownTimeRef.current + 0.2
-    ) {
-      lastKnownTimeRef.current = time;
-      lastProgressAtRef.current = now;
-    }
-
-    if (
-      now - lastSaveAtRef.current >=
-      8000
-    ) {
-      lastSaveAtRef.current = now;
-
+    const onBeforeUnload = () => {
       forceSaveNow();
-    }
-  }
+    };
 
-  function handleEnded() {
-    console.info(
-      `[RADIO] Faixa terminou | ${
-        tracksRef.current[currentIndexRef.current]?.name ??
-        'desconhecida'
-      }`
+    window.addEventListener(
+      'beforeunload',
+      onBeforeUnload
     );
 
-    if (!onlineRef.current) {
-      pendingNextOnReconnectRef.current = true;
-      setWaitingForNetwork(true);
+    return () => {
+      window.clearInterval(
+        interval
+      );
 
-      return;
-    }
+      window.removeEventListener(
+        'beforeunload',
+        onBeforeUnload
+      );
+    };
 
-    goNext('ended');
-  }
-
-  function handleAudioError() {
-    const audio = audioRef.current;
-
-    console.error(
-      `[RADIO] AUDIO ERROR | code=${
-        audio?.error?.code ?? 'unknown'
-      }`
-    );
-
-    handlePlaybackFailure(
-      `audio_error_${
-        audio?.error?.code ?? 'unknown'
-      }`
-    );
-  }
-
-  function handleStalled() {
-    console.warn(
-      `[RADIO] STALLED | ${
-        tracksRef.current[currentIndexRef.current]?.name ??
-        'desconhecida'
-      }`
-    );
-  }
-
-  function handleWaiting() {
-    console.warn(
-      `[RADIO] WAITING | ${
-        tracksRef.current[currentIndexRef.current]?.name ??
-        'desconhecida'
-      }`
-    );
-  }
-
-  function handlePlaying() {
-    const audio = audioRef.current;
-
-    if (!audio) return;
-
-    lastKnownTimeRef.current =
-      audio.currentTime || 0;
-
-    lastProgressAtRef.current =
-      Date.now();
-
-    setWaitingForNetwork(false);
-
-    console.info(
-      `[RADIO] ▶ PLAYING | ${
-        tracksRef.current[currentIndexRef.current]?.name ??
-        'desconhecida'
-      }`
-    );
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    tracks,
+    playlist,
+    currentIndex,
+    volume,
+    isPlaying,
+  ]);
 
   // ============================================================
-  // CONTROLES
+  // PLAY / PAUSE
   // ============================================================
 
   function handlePlayPause() {
-    const audio = audioRef.current;
+    /*
+      TOCAR
+    */
 
-    if (!audio) return;
-
-    // TOCAR
     if (!isPlayingRef.current) {
       isPlayingRef.current = true;
 
@@ -871,12 +1089,28 @@ export default function PlayerClient() {
 
       requestWakeLock();
 
-      if (!audio.src && currentTrack?.url) {
-        audio.src =
-          buildAudioUrl(currentTrack.url);
+      let audio =
+        audioRef.current;
 
-        audio.load();
+      /*
+        Se não existe player, cria um novo.
+      */
+
+      if (
+        !audio &&
+        tracksRef.current[
+          currentIndexRef.current
+        ]
+      ) {
+        audio =
+          createFreshAudio(
+            tracksRef.current[
+              currentIndexRef.current
+            ]
+          );
       }
+
+      if (!audio) return;
 
       audio
         .play()
@@ -905,21 +1139,30 @@ export default function PlayerClient() {
       return;
     }
 
-    // PAUSAR
+    /*
+      PAUSAR
+    */
+
     isPlayingRef.current = false;
 
     setIsPlaying(false);
     setNeedsUserPlay(false);
 
-    audio.pause();
+    audioRef.current?.pause();
 
     releaseWakeLock();
 
     forceSaveNow();
   }
 
+  // ============================================================
+  // NEXT / PREVIOUS
+  // ============================================================
+
   function handleNext() {
-    if (!tracksRef.current.length) {
+    if (
+      !tracksRef.current.length
+    ) {
       return;
     }
 
@@ -935,6 +1178,10 @@ export default function PlayerClient() {
   function handlePrev() {
     goPrevious();
   }
+
+  // ============================================================
+  // VOLUME
+  // ============================================================
 
   function handleVolumeChange(
     e: ChangeEvent<HTMLInputElement>
@@ -978,7 +1225,7 @@ export default function PlayerClient() {
   }
 
   // ============================================================
-  // ERRO
+  // ERROR
   // ============================================================
 
   if (
@@ -1019,7 +1266,7 @@ export default function PlayerClient() {
   }
 
   // ============================================================
-  // PLAYER
+  // UI
   // ============================================================
 
   return (
@@ -1063,12 +1310,17 @@ export default function PlayerClient() {
             </p>
 
             <p className="radio-track-name">
-              {tracks[currentIndex]?.name}
+              {
+                tracks[
+                  currentIndex
+                ]?.name
+              }
             </p>
 
             <p className="radio-track-meta">
-              Faixa {currentIndex + 1} de{' '}
-              {tracks.length}
+              Faixa{' '}
+              {currentIndex + 1}{' '}
+              de {tracks.length}
             </p>
           </div>
 
@@ -1158,18 +1410,6 @@ export default function PlayerClient() {
               }}
             />
           </div>
-
-          {/* UM ÚNICO PLAYER */}
-          <audio
-            ref={audioRef}
-            preload="auto"
-            onTimeUpdate={handleTimeUpdate}
-            onEnded={handleEnded}
-            onError={handleAudioError}
-            onStalled={handleStalled}
-            onWaiting={handleWaiting}
-            onPlaying={handlePlaying}
-          />
 
           <div className="radio-footer">
             <div className="radio-dot" />
