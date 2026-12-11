@@ -15,6 +15,8 @@ const STORAGE_KEY = 'radio_state_v1';
 
 const WATCHDOG_INTERVAL_MS = 4000;
 const STUCK_AFTER_MS = 12000;
+const SPECIAL_REFRESH_MS = 60000;
+const CONFIG_COLUMNS = 'current_playlist,special_enabled,special_playlist,special_interval,special_start,special_end';
 
 type Track = {
   id: string;
@@ -25,6 +27,39 @@ type Track = {
   playlist: string;
   sort_order?: number | null;
 };
+
+type SpecialConfig = {
+  special_enabled: boolean;
+  special_playlist: string | null;
+  special_interval: number;
+  special_start: string | null;
+  special_end: string | null;
+};
+
+function isSpecialActive(config: SpecialConfig | null, main: string, now = Date.now()) {
+  if (!config?.special_enabled || !config.special_playlist || config.special_playlist === main) return false;
+  if (!Number.isInteger(config.special_interval) || config.special_interval < 1) return false;
+  const start = config.special_start ? Date.parse(config.special_start) : -Infinity;
+  const end = config.special_end ? Date.parse(config.special_end) : Infinity;
+  return now >= start && now < end;
+}
+
+function specialKey(config: SpecialConfig | null) {
+  return config ? JSON.stringify([config.special_playlist, config.special_start, config.special_end]) : '';
+}
+
+// Sorteia sem reposição. Evita repetir a última faixa na virada do ciclo.
+function pickSpecial(list: Track[], used: string[], last: string | null, random = Math.random) {
+  let cycle = used.filter(id => list.some(track => track.id === id));
+  let available = list.filter(track => !cycle.includes(track.id));
+  if (!available.length) {
+    cycle = [];
+    available = list.length > 1 ? list.filter(track => track.id !== last) : list;
+  }
+  if (!available.length) return null;
+  const track = available[Math.floor(random() * available.length)];
+  return { track, used: [...cycle, track.id] };
+}
 
 function buildAudioUrl(path: string) {
   if (!path) return '';
@@ -62,6 +97,8 @@ export default function PlayerClient() {
   const [playlist, setPlaylist] = useState('loja');
   const [tracks, setTracks] = useState<Track[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [specialTrack, setSpecialTrack] = useState<Track | null>(null);
+  const [playbackRevision, setPlaybackRevision] = useState(0);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -95,6 +132,33 @@ export default function PlayerClient() {
 
   const tracksRef = useRef<Track[]>([]);
   const currentIndexRef = useRef(0);
+  const playlistRef = useRef('loja');
+  const specialConfigRef = useRef<SpecialConfig | null>(null);
+  const specialTracksRef = useRef<Track[]>([]);
+  const specialTrackRef = useRef<Track | null>(null);
+  const normalCountRef = useRef(0);
+  const specialUsedRef = useRef<string[]>([]);
+  const lastSpecialRef = useRef<string | null>(null);
+
+  function selectSpecial(track: Track | null) {
+    specialTrackRef.current = track;
+    setSpecialTrack(track);
+  }
+
+  function applySpecialConfig(config: SpecialConfig | null, specialList: Track[]) {
+    const oldConfig = specialConfigRef.current;
+    const sameCampaign = specialKey(oldConfig) === specialKey(config);
+    if (!sameCampaign) {
+      specialUsedRef.current = [];
+      lastSpecialRef.current = null;
+    }
+    if (!sameCampaign || !isSpecialActive(config, playlistRef.current) ||
+        !isSpecialActive(oldConfig, playlistRef.current)) {
+      normalCountRef.current = 0;
+    }
+    specialConfigRef.current = config;
+    specialTracksRef.current = specialList;
+  }
 
   const isPlayingRef = useRef(true);
   const volumeRef = useRef(1);
@@ -183,9 +247,15 @@ export default function PlayerClient() {
     const audio = audioRef.current;
 
     writeSavedState({
-      playlist,
+      playlist: playlistRef.current,
       sig: makePlaylistSig(tracksRef.current),
       index: currentIndexRef.current,
+      normalTrackId: tracksRef.current[currentIndexRef.current]?.id,
+      specialTrackId: specialTrackRef.current?.id ?? null,
+      specialKey: specialKey(specialConfigRef.current),
+      normalCount: normalCountRef.current,
+      specialUsed: specialUsedRef.current,
+      lastSpecialId: lastSpecialRef.current,
       time: audio?.currentTime || 0,
       volume: volumeRef.current,
       isPlaying: isPlayingRef.current,
@@ -279,12 +349,39 @@ export default function PlayerClient() {
     advancingRef.current = true;
 
     const oldIndex = currentIndexRef.current;
-    const nextIndex = (oldIndex + 1) % list.length;
+    const oldSpecial = specialTrackRef.current;
+    const oldTrack = oldSpecial ?? list[oldIndex];
+    const config = specialConfigRef.current;
+    const active = isSpecialActive(config, playlistRef.current);
+    let nextIndex = (oldIndex + 1) % list.length;
+    let nextSpecial: Track | null = null;
+
+    if (!active) normalCountRef.current = 0;
+
+    // Conta somente músicas convencionais concluídas, inclusive se a
+    // conexão caiu no final da faixa. Erros e avanços manuais não contam.
+    if (!oldSpecial && active && config) {
+      const completed = reason === 'ended' ||
+        (reason.startsWith('internet_reconnected') && audioRef.current?.ended === true);
+      if (completed && oldTrack?.type === 'music') normalCountRef.current += 1;
+
+      if (normalCountRef.current >= config.special_interval) {
+        const pick = pickSpecial(specialTracksRef.current, specialUsedRef.current, lastSpecialRef.current);
+        if (pick) {
+          nextSpecial = pick.track;
+          specialUsedRef.current = pick.used;
+          lastSpecialRef.current = pick.track.id;
+          normalCountRef.current = 0;
+          // Mantém o índice principal: após a especial, segue a próxima normal.
+          nextIndex = oldIndex;
+        }
+      }
+    }
 
     console.warn(
       `[RADIO] ⏭ PRÓXIMA | ${reason} | ` +
-        `"${list[oldIndex]?.name ?? '?'}" -> ` +
-        `"${list[nextIndex]?.name ?? '?'}"`
+        `"${oldTrack?.name ?? '?'}" -> ` +
+        `"${(nextSpecial ?? list[nextIndex])?.name ?? '?'}"`
     );
 
     pendingNextOnReconnectRef.current = false;
@@ -302,8 +399,9 @@ export default function PlayerClient() {
     lastProgressAtRef.current = Date.now();
 
     currentIndexRef.current = nextIndex;
-
+    selectSpecial(nextSpecial);
     setCurrentIndex(nextIndex);
+    setPlaybackRevision(value => value + 1);
 
     if (!isPlayingRef.current) {
       isPlayingRef.current = true;
@@ -323,12 +421,14 @@ export default function PlayerClient() {
     const list = tracksRef.current;
 
     if (!list.length) return;
-    if (!onlineRef.current) return;
+    if (!onlineRef.current || advancingRef.current) return;
 
-    const previousIndex =
-      currentIndexRef.current - 1 < 0
-        ? list.length - 1
-        : currentIndexRef.current - 1;
+    const previousIndex = specialTrackRef.current
+      ? currentIndexRef.current
+      : (currentIndexRef.current - 1 + list.length) % list.length;
+    normalCountRef.current = 0;
+    pendingNextOnReconnectRef.current = false;
+    setWaitingForNetwork(false);
 
     destroyCurrentAudio();
 
@@ -336,8 +436,9 @@ export default function PlayerClient() {
     lastProgressAtRef.current = Date.now();
 
     currentIndexRef.current = previousIndex;
-
+    selectSpecial(null);
     setCurrentIndex(previousIndex);
+    setPlaybackRevision(value => value + 1);
 
     isPlayingRef.current = true;
     setIsPlaying(true);
@@ -358,7 +459,7 @@ export default function PlayerClient() {
 
     console.error(
       `[RADIO] ❌ FALHA | ${reason} | faixa="${
-        tracksRef.current[currentIndexRef.current]?.name ??
+        (specialTrackRef.current ?? tracksRef.current[currentIndexRef.current])?.name ??
         'desconhecida'
       }"`,
       err ?? ''
@@ -376,8 +477,9 @@ export default function PlayerClient() {
       Não tenta ressuscitar a mesma faixa.
     */
 
+    const failedGeneration = audioGenerationRef.current;
     window.setTimeout(() => {
-      goNext(reason);
+      if (failedGeneration === audioGenerationRef.current) goNext(reason);
     }, 500);
   }
 
@@ -627,159 +729,192 @@ export default function PlayerClient() {
   // ============================================================
 
   useEffect(() => {
-    async function load() {
-      setLoading(true);
-      setError(null);
+    let cancelled = false;
+    let refreshing = false;
+    let ready = false;
 
-      restoringRef.current = true;
+    async function fetchConfig() {
+      const { data, error } = await supabase
+        .from('store_config')
+        .select(CONFIG_COLUMNS)
+        .eq('id', 1)
+        .single();
+      if (error) throw error;
+      return data;
+    }
 
+    async function fetchSpecial(config: SpecialConfig | null, main: string): Promise<Track[]> {
+      if (!isSpecialActive(config, main) || !config?.special_playlist) return [];
+      const { data, error } = await supabase
+        .from('tracks')
+        .select('*')
+        .eq('active', true)
+        .eq('playlist', config.special_playlist)
+        .eq('type', 'music')
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true });
+      if (error) throw error;
+      return ((data || []) as Track[]).filter(track => !!track.url);
+    }
+
+    async function refreshSpecial() {
+      if (cancelled || !ready || refreshing || !navigator.onLine) return;
+      refreshing = true;
       try {
-        onlineRef.current =
-          navigator.onLine;
-
-        let activePlaylist =
-          urlPlaylist || '';
-
-        if (!activePlaylist) {
-          const { data: config } =
-            await supabase
-              .from('store_config')
-              .select('current_playlist')
-              .eq('id', 1)
-              .single();
-
-          activePlaylist =
-            config?.current_playlist ??
-            'loja';
-        }
-
-        setPlaylist(activePlaylist);
-
-        const {
-          data,
-          error: tracksError,
-        } = await supabase
-          .from('tracks')
-          .select('*')
-          .eq('active', true)
-          .eq(
-            'playlist',
-            activePlaylist
-          )
-          .order('sort_order', {
-            ascending: true,
-          })
-          .order('created_at', {
-            ascending: true,
-          });
-
-        if (tracksError) {
-          throw tracksError;
-        }
-
-        const list =
-          (data || []) as Track[];
-
-        tracksRef.current = list;
-        setTracks(list);
-
-        const saved =
-          readSavedState();
-
-        const sig =
-          makePlaylistSig(list);
-
-        if (
-          saved &&
-          saved.playlist === activePlaylist &&
-          saved.sig === sig &&
-          typeof saved.index === 'number' &&
-          saved.index >= 0 &&
-          saved.index < list.length
-        ) {
-          if (
-            typeof saved.volume ===
-            'number'
-          ) {
-            volumeRef.current =
-              saved.volume;
-
-            setVolume(
-              saved.volume
-            );
+        const config = await fetchConfig();
+        if (cancelled) return;
+        let specialList: Track[] = [];
+        try {
+          specialList = await fetchSpecial(config, playlistRef.current);
+        } catch (err) {
+          // Não interrompe a música atual se a consulta complementar falhar.
+          console.warn('[RADIO] Falha carregando especiais', err);
+          if (specialKey(config) === specialKey(specialConfigRef.current)) {
+            specialList = specialTracksRef.current;
           }
-
-          if (
-            typeof saved.isPlaying ===
-            'boolean'
-          ) {
-            isPlayingRef.current =
-              saved.isPlaying;
-
-            setIsPlaying(
-              saved.isPlaying
-            );
-          }
-
-          restoreTimeRef.current =
-            typeof saved.time ===
-            'number'
-              ? saved.time
-              : 0;
-
-          currentIndexRef.current =
-            saved.index;
-
-          setCurrentIndex(
-            saved.index
-          );
-        } else {
-          restoreTimeRef.current = null;
-
-          currentIndexRef.current = 0;
-          setCurrentIndex(0);
         }
-
-        window.setTimeout(() => {
-          restoringRef.current = false;
-        }, 0);
+        if (!cancelled) applySpecialConfig(config, specialList);
       } catch (err) {
-        console.error(
-          '[RADIO] Erro carregando playlist',
-          err
-        );
-
-        setError(
-          'Não foi possível carregar as músicas.'
-        );
-
-        tracksRef.current = [];
-        setTracks([]);
-
-        window.setTimeout(() => {
-          restoringRef.current = false;
-        }, 0);
+        console.warn('[RADIO] Falha atualizando programação especial', err);
       } finally {
-        setLoading(false);
+        refreshing = false;
       }
     }
 
-    load();
+    async function load() {
+      setLoading(true);
+      setError(null);
+      restoringRef.current = true;
+      normalCountRef.current = 0;
+      specialConfigRef.current = null;
+      specialTracksRef.current = [];
+      specialUsedRef.current = [];
+      lastSpecialRef.current = null;
+      selectSpecial(null);
 
+      try {
+        onlineRef.current = navigator.onLine;
+        let config: (SpecialConfig & { current_playlist: string | null }) | null = null;
+        try {
+          config = await fetchConfig();
+        } catch (err) {
+          console.warn('[RADIO] Configuração especial indisponível', err);
+        }
+        if (cancelled) return;
+
+        let activePlaylist = urlPlaylist || config?.current_playlist || '';
+        if (!activePlaylist) {
+          const { data: mainConfig, error: mainError } = await supabase
+            .from('store_config').select('current_playlist').eq('id', 1).single();
+          if (mainError) console.warn('[RADIO] Configuração principal indisponível', mainError);
+          activePlaylist = mainConfig?.current_playlist ?? 'loja';
+        }
+        if (cancelled) return;
+        playlistRef.current = activePlaylist;
+        setPlaylist(activePlaylist);
+
+        const { data, error: tracksError } = await supabase
+          .from('tracks')
+          .select('*')
+          .eq('active', true)
+          .eq('playlist', activePlaylist)
+          .order('sort_order', { ascending: true })
+          .order('created_at', { ascending: true });
+        if (tracksError) throw tracksError;
+        if (cancelled) return;
+
+        const list = (data || []) as Track[];
+        let specialList: Track[] = [];
+        try {
+          specialList = await fetchSpecial(config, activePlaylist);
+        } catch (err) {
+          console.warn('[RADIO] Iniciando sem programação especial', err);
+        }
+        if (cancelled) return;
+        applySpecialConfig(config, specialList);
+
+        const saved = readSavedState();
+        const sig = makePlaylistSig(list);
+        let index = 0;
+        let resumeSpecial: Track | null = null;
+        restoreTimeRef.current = null;
+
+        if (saved && saved.playlist === activePlaylist) {
+          if (typeof saved.volume === 'number' && Number.isFinite(saved.volume)) {
+            volumeRef.current = Math.min(1, Math.max(0, saved.volume));
+            setVolume(volumeRef.current);
+          }
+          if (typeof saved.isPlaying === 'boolean') {
+            isPlayingRef.current = saved.isPlaying;
+            setIsPlaying(saved.isPlaying);
+          }
+          const sameListIndex = saved.sig === sig && Number.isInteger(saved.index) &&
+            saved.index >= 0 && saved.index < list.length ? saved.index : -1;
+          const idIndex = list.findIndex(track => track.id === saved.normalTrackId);
+          const resumeIndex = idIndex >= 0 ? idIndex : sameListIndex;
+
+          if (isSpecialActive(config, activePlaylist) && saved.specialKey === specialKey(config)) {
+            specialUsedRef.current = Array.isArray(saved.specialUsed)
+              ? saved.specialUsed.filter((id: unknown) => typeof id === 'string') : [];
+            lastSpecialRef.current = typeof saved.lastSpecialId === 'string' ? saved.lastSpecialId : null;
+            normalCountRef.current = Number.isInteger(saved.normalCount) && saved.normalCount >= 0
+              ? saved.normalCount : 0;
+            if (resumeIndex >= 0) {
+              resumeSpecial = specialList.find(track => track.id === saved.specialTrackId) ?? null;
+            }
+          }
+          if (resumeIndex >= 0) {
+            index = resumeIndex;
+            if (saved.specialTrackId && !resumeSpecial) {
+              // Se a campanha encerrou, volta à próxima música principal.
+              index = (index + 1) % list.length;
+            } else {
+              restoreTimeRef.current = typeof saved.time === 'number' && Number.isFinite(saved.time)
+                ? saved.time : 0;
+            }
+          }
+        }
+
+        tracksRef.current = list;
+        currentIndexRef.current = index;
+        setTracks(list);
+        setCurrentIndex(index);
+        selectSpecial(resumeSpecial);
+        ready = true;
+        restoringRef.current = false;
+      } catch (err) {
+        if (cancelled) return;
+        console.error('[RADIO] Erro carregando playlist', err);
+        setError('Não foi possível carregar as músicas.');
+        tracksRef.current = [];
+        setTracks([]);
+        restoringRef.current = false;
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    void load();
+    const interval = window.setInterval(() => { void refreshSpecial(); }, SPECIAL_REFRESH_MS);
+    const onOnline = () => { void refreshSpecial(); };
+    window.addEventListener('online', onOnline);
     return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener('online', onOnline);
       destroyCurrentAudio();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlPlaylist]);
 
-  const currentTrack =
-    tracks[currentIndex];
+  const currentTrack = specialTrack ?? tracks[currentIndex];
 
   // ============================================================
   // CRIA PLAYER NOVO A CADA MÚSICA
   // ============================================================
 
   useEffect(() => {
-    if (!currentTrack?.url) return;
+    if (loading || !currentTrack?.url) return;
 
     currentIndexRef.current =
       currentIndex;
@@ -809,8 +944,11 @@ export default function PlayerClient() {
 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    loading,
     currentIndex,
+    currentTrack?.id,
     currentTrack?.url,
+    playbackRevision,
   ]);
 
   // ============================================================
@@ -1068,6 +1206,8 @@ export default function PlayerClient() {
     tracks,
     playlist,
     currentIndex,
+    specialTrack,
+    playbackRevision,
     volume,
     isPlaying,
   ]);
@@ -1096,18 +1236,9 @@ export default function PlayerClient() {
         Se não existe player, cria um novo.
       */
 
-      if (
-        !audio &&
-        tracksRef.current[
-          currentIndexRef.current
-        ]
-      ) {
-        audio =
-          createFreshAudio(
-            tracksRef.current[
-              currentIndexRef.current
-            ]
-          );
+      const selected = specialTrackRef.current ?? tracksRef.current[currentIndexRef.current];
+      if (!audio && selected) {
+        audio = createFreshAudio(selected);
       }
 
       if (!audio) return;
@@ -1310,17 +1441,13 @@ export default function PlayerClient() {
             </p>
 
             <p className="radio-track-name">
-              {
-                tracks[
-                  currentIndex
-                ]?.name
-              }
+              {currentTrack?.name}
             </p>
 
             <p className="radio-track-meta">
-              Faixa{' '}
-              {currentIndex + 1}{' '}
-              de {tracks.length}
+              {specialTrack
+                ? `Programação especial • ${specialTrack.playlist === 'natal' ? 'Natal' : specialTrack.playlist}`
+                : `Faixa ${currentIndex + 1} de ${tracks.length}`}
             </p>
           </div>
 
