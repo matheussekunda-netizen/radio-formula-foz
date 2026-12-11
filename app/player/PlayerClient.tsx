@@ -16,7 +16,9 @@ const STORAGE_KEY = 'radio_state_v1';
 const WATCHDOG_INTERVAL_MS = 4000;
 const STUCK_AFTER_MS = 12000;
 const SPECIAL_REFRESH_MS = 60000;
-const CONFIG_COLUMNS = 'current_playlist,special_enabled,special_playlist,special_interval,special_start,special_end';
+const CONFIG_COLUMNS = 'current_playlist,special_enabled,special_playlist,special_interval,special_start,special_end,playback_mode';
+const AD_INTERVAL = 12;
+type PlaybackMode = 'sequential' | 'smart';
 
 type Track = {
   id: string;
@@ -26,9 +28,11 @@ type Track = {
   active: boolean;
   playlist: string;
   sort_order?: number | null;
+  genre?: string | null;
 };
 
 type SpecialConfig = {
+  playback_mode?: PlaybackMode;
   special_enabled: boolean;
   special_playlist: string | null;
   special_interval: number;
@@ -61,6 +65,47 @@ function pickSpecial(list: Track[], used: string[], last: string | null, random 
   return { track, used: [...cycle, track.id] };
 }
 
+function genreOf(track?: Track | null) {
+  if (!track) return '';
+  const genre = track.genre?.trim().toLowerCase();
+  if (genre) return genre;
+  const name = track.name.trim().toLowerCase();
+  if (['anuncio', 'anuncio1', 'anuncio2', 'anuncios'].includes(name)) return 'anuncios';
+  if (['mpb', 'bossa', 'brasil'].includes(name)) return 'brasil';
+  return ['chill', 'jazz', 'pop', 'balanga', 'blues', 'rnb', 'rock', 'natal'].includes(name) ? name : 'outros';
+}
+
+function isAd(track?: Track | null) {
+  return !!track && (genreOf(track) === 'anuncios' || ['ad', 'ads', 'advertisement', 'anuncio', 'commercial'].includes(track.type.toLowerCase()));
+}
+
+function isRegular(track?: Track | null) {
+  return !!track && track.type === 'music' && !isAd(track) && genreOf(track) !== 'natal';
+}
+
+// Sorteio proporcional ao estoque restante de faixas, sem reposição.
+// Evita o mesmo gênero em sequência quando ainda há alternativa.
+function pickSmart(list: Track[], used: string[], last: Track | null, random = Math.random) {
+  const pool = list.filter(isRegular);
+  const ids = new Set(pool.map(track => track.id));
+  let cycle = [...new Set(used.filter(id => ids.has(id)))];
+  let seen = new Set(cycle);
+  let available = pool.filter(track => !seen.has(track.id));
+  if (!available.length) {
+    cycle = [];
+    available = pool.length > 1 ? pool.filter(track => track.id !== last?.id) : pool;
+  }
+  if (!available.length) return null;
+  const different = available.filter(track => genreOf(track) !== genreOf(last));
+  if (different.length) available = different;
+  const track = available[Math.floor(random() * available.length)];
+  return { track, used: [...cycle, track.id] };
+}
+
+function savedIds(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
+}
+
 function buildAudioUrl(path: string) {
   if (!path) return '';
 
@@ -75,30 +120,33 @@ function makePlaylistSig(list: Track[]) {
   return `${list.length}:${list.map((track) => track.id).join(',')}`;
 }
 
-function readSavedState(): any | null {
+function readSavedState(key = STORAGE_KEY): any | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
   }
 }
 
-function writeSavedState(state: any) {
+function writeSavedState(state: any, key = STORAGE_KEY) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(key, JSON.stringify(state));
   } catch {}
 }
 
 export default function PlayerClient() {
   const searchParams = useSearchParams();
   const urlPlaylist = searchParams.get('pl');
+  const modeOverride = searchParams.get('mode');
+  const storageKey = modeOverride === 'smart' || modeOverride === 'sequential' ? `${STORAGE_KEY}_test_${modeOverride}` : STORAGE_KEY;
 
   const [playlist, setPlaylist] = useState('loja');
   const [tracks, setTracks] = useState<Track[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [specialTrack, setSpecialTrack] = useState<Track | null>(null);
   const [playbackRevision, setPlaybackRevision] = useState(0);
+  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('sequential');
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -139,6 +187,29 @@ export default function PlayerClient() {
   const normalCountRef = useRef(0);
   const specialUsedRef = useRef<string[]>([]);
   const lastSpecialRef = useRef<string | null>(null);
+  const playbackModeRef = useRef<PlaybackMode>('sequential');
+  const desiredModeRef = useRef<PlaybackMode>('sequential');
+  const pendingLibraryRef = useRef<Track[] | null>(null);
+  const smartUsedRef = useRef<string[]>([]);
+  const smartHistoryRef = useRef<string[]>([]);
+  const adCountRef = useRef(0);
+  const adUsedRef = useRef<string[]>([]);
+  const lastAdRef = useRef<string | null>(null);
+
+  function resolveMode(config: SpecialConfig | null, main: string): PlaybackMode {
+    // A playlist natal continua disponível para reprodução isolada.
+    if (main === 'natal' || main === config?.special_playlist) return 'sequential';
+    if (modeOverride === 'smart' || modeOverride === 'sequential') return modeOverride;
+    return config?.playback_mode === 'smart' ? 'smart' : 'sequential';
+  }
+
+  function rememberSmart(track?: Track | null) {
+    if (!isRegular(track) || !track) return;
+    if (!smartUsedRef.current.includes(track.id)) smartUsedRef.current.push(track.id);
+    if (smartHistoryRef.current[smartHistoryRef.current.length - 1] !== track.id) {
+      smartHistoryRef.current = [...smartHistoryRef.current, track.id].slice(-1000);
+    }
+  }
 
   function selectSpecial(track: Track | null) {
     specialTrackRef.current = track;
@@ -256,11 +327,18 @@ export default function PlayerClient() {
       normalCount: normalCountRef.current,
       specialUsed: specialUsedRef.current,
       lastSpecialId: lastSpecialRef.current,
+      playbackMode: playbackModeRef.current,
+      smartUsed: smartUsedRef.current,
+      smartHistory: smartHistoryRef.current,
+      adCount: adCountRef.current,
+      adUsed: adUsedRef.current,
+      lastAdId: lastAdRef.current,
+      insertKind: specialTrackRef.current ? (isAd(specialTrackRef.current) ? 'ad' : 'special') : null,
       time: audio?.currentTime || 0,
       volume: volumeRef.current,
       isPlaying: isPlayingRef.current,
       updatedAt: Date.now(),
-    });
+    }, storageKey);
   }
 
   // ============================================================
@@ -350,30 +428,79 @@ export default function PlayerClient() {
 
     const oldIndex = currentIndexRef.current;
     const oldSpecial = specialTrackRef.current;
-    const oldTrack = oldSpecial ?? list[oldIndex];
+    const oldNormal = list[oldIndex];
+    const oldTrack = oldSpecial ?? oldNormal;
     const config = specialConfigRef.current;
     const active = isSpecialActive(config, playlistRef.current);
+    const completed = reason === 'ended' ||
+      (reason.startsWith('internet_reconnected') && audioRef.current?.ended === true);
+    const refreshed = pendingLibraryRef.current;
+    // Adota o catálogo atualizado apenas na troca de faixa, nunca durante o áudio.
+    const nextList = refreshed?.length ? refreshed : list;
+    const desired = desiredModeRef.current;
+    const mode: PlaybackMode = desired === 'smart' && nextList.some(isRegular) ? 'smart' : 'sequential';
+    const oldMode = playbackModeRef.current;
+    if (mode !== oldMode) {
+      playbackModeRef.current = mode;
+      setPlaybackMode(mode);
+      if (mode === 'smart') {
+        smartUsedRef.current = [];
+        smartHistoryRef.current = [];
+        adCountRef.current = 0;
+        adUsedRef.current = [];
+        lastAdRef.current = null;
+        rememberSmart(oldNormal);
+      }
+    }
     let nextIndex = (oldIndex + 1) % list.length;
     let nextSpecial: Track | null = null;
-
     if (!active) normalCountRef.current = 0;
+    if (!oldSpecial && completed && isRegular(oldTrack)) {
+      if (active) normalCountRef.current += 1;
+      if (mode === 'smart') adCountRef.current += 1;
+    }
 
-    // Conta somente músicas convencionais concluídas, inclusive se a
-    // conexão caiu no final da faixa. Erros e avanços manuais não contam.
-    if (!oldSpecial && active && config) {
-      const completed = reason === 'ended' ||
-        (reason.startsWith('internet_reconnected') && audioRef.current?.ended === true);
-      if (completed && oldTrack?.type === 'music') normalCountRef.current += 1;
-
-      if (normalCountRef.current >= config.special_interval) {
-        const pick = pickSpecial(specialTracksRef.current, specialUsedRef.current, lastSpecialRef.current);
+    // Prioriza Natal quando ambos estiverem pendentes; não encadeia inserções.
+    if (!oldSpecial && active && config && normalCountRef.current >= config.special_interval) {
+      const pick = pickSpecial(specialTracksRef.current, specialUsedRef.current, lastSpecialRef.current);
+      if (pick) {
+        nextSpecial = pick.track;
+        specialUsedRef.current = pick.used;
+        lastSpecialRef.current = pick.track.id;
+        normalCountRef.current = 0;
+      }
+    }
+    if (!oldSpecial && !nextSpecial && mode === 'smart' && adCountRef.current >= AD_INTERVAL) {
+      const pick = pickSpecial(nextList.filter(isAd), adUsedRef.current, lastAdRef.current);
+      if (pick) {
+        nextSpecial = pick.track;
+        adUsedRef.current = pick.used;
+        lastAdRef.current = pick.track.id;
+        adCountRef.current = 0;
+      }
+    }
+    let playbackList = list;
+    if (nextSpecial) {
+      // Mantém a âncora normal até a inserção terminar.
+      nextIndex = oldIndex;
+    } else {
+      playbackList = nextList;
+      pendingLibraryRef.current = null;
+      if (mode === 'smart') {
+        const pick = pickSmart(playbackList, smartUsedRef.current, oldNormal ?? null);
         if (pick) {
-          nextSpecial = pick.track;
-          specialUsedRef.current = pick.used;
-          lastSpecialRef.current = pick.track.id;
-          normalCountRef.current = 0;
-          // Mantém o índice principal: após a especial, segue a próxima normal.
-          nextIndex = oldIndex;
+          smartUsedRef.current = pick.used;
+          rememberSmart(pick.track);
+          nextIndex = playbackList.findIndex(track => track.id === pick.track.id);
+        }
+      } else {
+        const anchor = playbackList.findIndex(track => track.id === oldNormal?.id);
+        if (anchor >= 0) nextIndex = (anchor + 1) % playbackList.length;
+        else {
+          // Se a faixa corrente foi removida, busca a próxima sobrevivente da ordem antiga.
+          const surviving = Array.from({ length: list.length }, (_, i) => list[(oldIndex + i + 1) % list.length])
+            .map(track => playbackList.findIndex(item => item.id === track.id)).find(index => index >= 0);
+          nextIndex = surviving ?? 0;
         }
       }
     }
@@ -381,7 +508,7 @@ export default function PlayerClient() {
     console.warn(
       `[RADIO] ⏭ PRÓXIMA | ${reason} | ` +
         `"${oldTrack?.name ?? '?'}" -> ` +
-        `"${(nextSpecial ?? list[nextIndex])?.name ?? '?'}"`
+        `"${(nextSpecial ?? playbackList[nextIndex])?.name ?? '?'}"`
     );
 
     pendingNextOnReconnectRef.current = false;
@@ -398,6 +525,10 @@ export default function PlayerClient() {
     lastKnownTimeRef.current = 0;
     lastProgressAtRef.current = Date.now();
 
+    if (playbackList !== list) {
+      tracksRef.current = playbackList;
+      setTracks(playbackList);
+    }
     currentIndexRef.current = nextIndex;
     selectSpecial(nextSpecial);
     setCurrentIndex(nextIndex);
@@ -423,9 +554,20 @@ export default function PlayerClient() {
     if (!list.length) return;
     if (!onlineRef.current || advancingRef.current) return;
 
-    const previousIndex = specialTrackRef.current
+    let previousIndex = specialTrackRef.current
       ? currentIndexRef.current
       : (currentIndexRef.current - 1 + list.length) % list.length;
+    if (playbackModeRef.current === 'smart') {
+      previousIndex = currentIndexRef.current;
+      if (!specialTrackRef.current) {
+        while (smartHistoryRef.current.length > 1) {
+          smartHistoryRef.current.pop();
+          const id = smartHistoryRef.current[smartHistoryRef.current.length - 1];
+          const index = list.findIndex(track => track.id === id && isRegular(track));
+          if (index >= 0) { previousIndex = index; break; }
+        }
+      }
+    }
     normalCountRef.current = 0;
     pendingNextOnReconnectRef.current = false;
     setWaitingForNetwork(false);
@@ -757,6 +899,23 @@ export default function PlayerClient() {
       return ((data || []) as Track[]).filter(track => !!track.url);
     }
 
+    async function fetchMain(main: string): Promise<Track[]> {
+      // Paginação evita o limite padrão de 1000 registros da API.
+      const result: Track[] = [];
+      const pageSize = 500;
+      for (let start = 0; ; start += pageSize) {
+        const { data, error } = await supabase.from('tracks').select('*')
+          .eq('active', true).eq('playlist', main)
+          .order('sort_order', { ascending: true, nullsFirst: false })
+          .order('created_at', { ascending: true }).order('id', { ascending: true })
+          .range(start, start + pageSize - 1);
+        if (error) throw error;
+        const page = (data || []) as Track[];
+        result.push(...page.filter(track => !!track.url));
+        if (page.length < pageSize) return result;
+      }
+    }
+
     async function refreshSpecial() {
       if (cancelled || !ready || refreshing || !navigator.onLine) return;
       refreshing = true;
@@ -773,7 +932,18 @@ export default function PlayerClient() {
             specialList = specialTracksRef.current;
           }
         }
-        if (!cancelled) applySpecialConfig(config, specialList);
+        if (!cancelled) {
+          applySpecialConfig(config, specialList);
+          desiredModeRef.current = resolveMode(config, playlistRef.current);
+        }
+        try {
+          const fresh = await fetchMain(playlistRef.current);
+          if (!cancelled && fresh.length) {
+            pendingLibraryRef.current = JSON.stringify(fresh) === JSON.stringify(tracksRef.current) ? null : fresh;
+          }
+        } catch (err) {
+          console.warn('[RADIO] Biblioteca indisponível; mantendo catálogo anterior', err);
+        }
       } catch (err) {
         console.warn('[RADIO] Falha atualizando programação especial', err);
       } finally {
@@ -790,6 +960,12 @@ export default function PlayerClient() {
       specialTracksRef.current = [];
       specialUsedRef.current = [];
       lastSpecialRef.current = null;
+      pendingLibraryRef.current = null;
+      smartUsedRef.current = [];
+      smartHistoryRef.current = [];
+      adCountRef.current = 0;
+      adUsedRef.current = [];
+      lastAdRef.current = null;
       selectSpecial(null);
 
       try {
@@ -813,17 +989,13 @@ export default function PlayerClient() {
         playlistRef.current = activePlaylist;
         setPlaylist(activePlaylist);
 
-        const { data, error: tracksError } = await supabase
-          .from('tracks')
-          .select('*')
-          .eq('active', true)
-          .eq('playlist', activePlaylist)
-          .order('sort_order', { ascending: true })
-          .order('created_at', { ascending: true });
-        if (tracksError) throw tracksError;
+        const list = await fetchMain(activePlaylist);
         if (cancelled) return;
-
-        const list = (data || []) as Track[];
+        const desired = resolveMode(config, activePlaylist);
+        const mode = desired === 'smart' && list.some(isRegular) ? 'smart' : 'sequential';
+        desiredModeRef.current = desired;
+        playbackModeRef.current = mode;
+        setPlaybackMode(mode);
         let specialList: Track[] = [];
         try {
           specialList = await fetchSpecial(config, activePlaylist);
@@ -833,10 +1005,11 @@ export default function PlayerClient() {
         if (cancelled) return;
         applySpecialConfig(config, specialList);
 
-        const saved = readSavedState();
+        const saved = readSavedState(storageKey);
         const sig = makePlaylistSig(list);
         let index = 0;
         let resumeSpecial: Track | null = null;
+        let resumed = false;
         restoreTimeRef.current = null;
 
         if (saved && saved.playlist === activePlaylist) {
@@ -863,11 +1036,26 @@ export default function PlayerClient() {
               resumeSpecial = specialList.find(track => track.id === saved.specialTrackId) ?? null;
             }
           }
-          if (resumeIndex >= 0) {
+          if (mode === 'smart' && saved.playbackMode === 'smart') {
+            smartUsedRef.current = savedIds(saved.smartUsed);
+            smartHistoryRef.current = savedIds(saved.smartHistory).slice(-1000);
+            adCountRef.current = Number.isInteger(saved.adCount) && saved.adCount >= 0 ? saved.adCount : 0;
+            adUsedRef.current = savedIds(saved.adUsed);
+            lastAdRef.current = typeof saved.lastAdId === 'string' ? saved.lastAdId : null;
+            if (resumeIndex >= 0 && saved.insertKind === 'ad') {
+              resumeSpecial = list.find(track => track.id === saved.specialTrackId && isAd(track)) ?? null;
+            }
+          }
+          if (resumeIndex >= 0 && (mode !== 'smart' || isRegular(list[resumeIndex]))) {
             index = resumeIndex;
+            resumed = true;
             if (saved.specialTrackId && !resumeSpecial) {
               // Se a campanha encerrou, volta à próxima música principal.
-              index = (index + 1) % list.length;
+              if (mode === 'smart') {
+                rememberSmart(list[index]);
+                const pick = pickSmart(list, smartUsedRef.current, list[index]);
+                if (pick) { smartUsedRef.current = pick.used; index = list.findIndex(track => track.id === pick.track.id); }
+              } else index = (index + 1) % list.length;
             } else {
               restoreTimeRef.current = typeof saved.time === 'number' && Number.isFinite(saved.time)
                 ? saved.time : 0;
@@ -875,6 +1063,15 @@ export default function PlayerClient() {
           }
         }
 
+        if (mode === 'smart') {
+          if (!resumed) {
+            const pick = pickSmart(list, smartUsedRef.current, null);
+            if (pick) { smartUsedRef.current = pick.used; index = list.findIndex(track => track.id === pick.track.id); }
+            restoreTimeRef.current = null;
+            resumeSpecial = null;
+          }
+          rememberSmart(list[index]);
+        }
         tracksRef.current = list;
         currentIndexRef.current = index;
         setTracks(list);
@@ -905,7 +1102,7 @@ export default function PlayerClient() {
       destroyCurrentAudio();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [urlPlaylist]);
+  }, [urlPlaylist, modeOverride]);
 
   const currentTrack = specialTrack ?? tracks[currentIndex];
 
@@ -1446,8 +1643,8 @@ export default function PlayerClient() {
 
             <p className="radio-track-meta">
               {specialTrack
-                ? `Programação especial • ${specialTrack.playlist === 'natal' ? 'Natal' : specialTrack.playlist}`
-                : `Faixa ${currentIndex + 1} de ${tracks.length}`}
+                ? (isAd(specialTrack) ? 'Anúncio institucional' : `Programação especial • ${specialTrack.playlist === 'natal' ? 'Natal' : specialTrack.playlist}`)
+                : playbackMode === 'smart' ? `Modo inteligente • ${genreOf(currentTrack)}` : `Faixa ${currentIndex + 1} de ${tracks.length}`}
             </p>
           </div>
 
